@@ -214,24 +214,103 @@ class RoutingAgent:
     # 6. Main route planning function
 
     def plan_route(self, decisions):
+    bins_to_collect = [
+        item
+        for item in decisions
+        if item.get("collection_required", False)
+    ]
 
-        bins_to_collect = [
-            bin_data
-            for bin_data in decisions
-            if bin_data.get("collection_required", False)
-        ]
+    if not bins_to_collect:
+        return {
+            "route": [],
+            "initial_route_bin_ids": [],
+            "optimized_route_bin_ids": [],
+            "return_distance_km": 0.0,
+            "total_distance_km": 0.0,
+            "baseline_distance_km": 0.0,
+            "distance_saved_km": 0.0,
+            "improvement_percent": 0.0,
+            "optimization_improved": False,
+            "optimization_iterations": 0,
+            "message": "No bins require collection.",
+        }
 
-        # No bins require collection
-        if not bins_to_collect:
+    for bin_data in bins_to_collect:
+        if "latitude" not in bin_data or "longitude" not in bin_data:
+            raise ValueError(
+                f"Missing coordinates for {bin_data.get('bin_id')}"
+            )
 
-            return {
-                "route": [],
-                "return_distance_km": 0,
-                "total_distance_km": 0,
-                "baseline_distance_km": 0,
-                "optimization_iterations": 0,
-                "message": "No bins require collection."
-            }
+    # Baseline: priority-constrained Nearest Neighbour route.
+    initial_route = self.generate_initial_route(bins_to_collect)
+    baseline_distance = self.calculate_route_distance(initial_route)
+
+    # Improve the baseline using priority-constrained 2-opt.
+    optimized_route, iterations = self.optimize_route(initial_route)
+    total_distance = self.calculate_route_distance(optimized_route)
+
+    # Keep the existing final-route details for compatibility.
+    route_details = []
+    current_lat = self.depot["latitude"]
+    current_lon = self.depot["longitude"]
+
+    for bin_data in optimized_route:
+        leg_distance = self.calculate_distance(
+            current_lat,
+            current_lon,
+            bin_data["latitude"],
+            bin_data["longitude"],
+        )
+
+        route_details.append({
+            "bin_id": bin_data["bin_id"],
+            "priority": self.get_priority(bin_data),
+            "action": bin_data.get("action", "COLLECT"),
+            "latitude": float(bin_data["latitude"]),
+            "longitude": float(bin_data["longitude"]),
+            "distance_from_previous_km": round(leg_distance, 3),
+        })
+
+        current_lat = bin_data["latitude"]
+        current_lon = bin_data["longitude"]
+
+    # Return leg is included in total_distance and reported separately.
+    return_distance = self.calculate_distance(
+        current_lat,
+        current_lon,
+        self.depot["latitude"],
+        self.depot["longitude"],
+    )
+
+    distance_saved = baseline_distance - total_distance
+    improvement_percent = (
+        distance_saved / baseline_distance * 100
+        if baseline_distance > 0
+        else 0.0
+    )
+    improved = distance_saved > self.EPSILON
+
+    initial_ids = [item["bin_id"] for item in initial_route]
+    optimized_ids = [item["bin_id"] for item in optimized_route]
+
+    return {
+        "route": route_details,
+        "initial_route_bin_ids": initial_ids,
+        "optimized_route_bin_ids": optimized_ids,
+        "return_distance_km": round(return_distance, 3),
+        "total_distance_km": round(total_distance, 3),
+        "baseline_distance_km": round(baseline_distance, 3),
+        "distance_saved_km": round(distance_saved, 3),
+        "improvement_percent": round(improvement_percent, 2),
+        "optimization_improved": improved,
+        # In this implementation, this counts accepted improvement rounds.
+        "optimization_iterations": iterations,
+        "message": (
+            "Priority-constrained 2-opt improved the initial route."
+            if improved
+            else "2-opt found no strict improvement to the initial route."
+        ),
+    }
 
         # Validate coordinates
         for bin_data in bins_to_collect:
