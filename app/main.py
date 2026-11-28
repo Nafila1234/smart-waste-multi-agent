@@ -431,24 +431,21 @@ def build_route_summary(route_info, decisions, coordinator):
 
 
 def render_route_map(route_summary):
-    """Display the optimized simulated route on an OpenStreetMap basemap."""
-    stops = route_summary["stops"]
-    depot = (
-        route_summary["depot_latitude"],
-        route_summary["depot_longitude"],
-    )
+    """Display a simulated route on an OpenStreetMap basemap."""
 
+    stops = route_summary.get("stops", [])
     if not stops:
         st.info("No bins currently require collection.")
         return
 
+    depot = (
+        float(route_summary["depot_latitude"]),
+        float(route_summary["depot_longitude"]),
+    )
     stop_points = [
         (float(stop["latitude"]), float(stop["longitude"]))
         for stop in stops
     ]
-
-    # The line starts at the depot, visits stops in order, and returns
-    # to the depot. These are straight coordinate segments, not road paths.
     route_points = [depot] + stop_points + [depot]
 
     route_map = folium.Map(
@@ -458,7 +455,7 @@ def render_route_map(route_summary):
         control_scale=True,
     )
 
-    # Draw each route leg. The last leg is dashed and marked as the return.
+    # The final segment explicitly returns to the depot.
     for index in range(len(route_points) - 1):
         is_return_leg = index == len(route_points) - 2
 
@@ -480,9 +477,13 @@ def render_route_map(route_summary):
         tooltip="Starting Depot / Return Depot",
         popup=(
             "<b>Starting Depot</b><br>"
-            "The route begins here and returns here at the end."
+            "The route starts here and returns here at the end."
         ),
-        icon=folium.Icon(color="red", icon="home", prefix="fa"),
+        icon=folium.Icon(
+            color="red",
+            icon="home",
+            prefix="fa",
+        ),
     ).add_to(route_map)
 
     priority_colours = {
