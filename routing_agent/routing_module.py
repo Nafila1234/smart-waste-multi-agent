@@ -28,14 +28,20 @@ class RoutingAgent:
             latitude = float(latitude)
             longitude = float(longitude)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid coordinates for {label}.") from exc
+            raise ValueError(
+                f"Invalid coordinates for {label}."
+            ) from exc
 
         if not math.isfinite(latitude) or not math.isfinite(longitude):
             raise ValueError(f"Coordinates for {label} must be finite.")
         if not -90 <= latitude <= 90:
-            raise ValueError(f"Latitude for {label} must be between -90 and 90.")
+            raise ValueError(
+                f"Latitude for {label} must be between -90 and 90."
+            )
         if not -180 <= longitude <= 180:
-            raise ValueError(f"Longitude for {label} must be between -180 and 180.")
+            raise ValueError(
+                f"Longitude for {label} must be between -180 and 180."
+            )
 
         return latitude, longitude
 
@@ -52,15 +58,18 @@ class RoutingAgent:
         delta_lat = lat2 - lat1
         delta_lon = lon2 - lon1
 
-        a = (
+        value = (
             math.sin(delta_lat / 2) ** 2
             + math.cos(lat1)
             * math.cos(lat2)
             * math.sin(delta_lon / 2) ** 2
         )
-        a = min(1.0, max(0.0, a))
-        central_angle = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+        value = min(1.0, max(0.0, value))
 
+        central_angle = 2 * math.atan2(
+            math.sqrt(value),
+            math.sqrt(1.0 - value),
+        )
         return self.EARTH_RADIUS_KM * central_angle
 
     def get_priority(self, bin_data):
@@ -68,21 +77,22 @@ class RoutingAgent:
         return priority if priority in self.PRIORITY_ORDER else "LOW"
 
     def generate_initial_route(self, bins_to_collect):
-        """Create a priority-ordered Nearest Neighbour route."""
-        groups = {}
+        """Build a priority-ordered Nearest Neighbour route."""
+        priority_groups = {}
+
         for bin_data in bins_to_collect:
             priority = self.get_priority(bin_data)
-            groups.setdefault(priority, []).append(bin_data)
+            priority_groups.setdefault(priority, []).append(bin_data)
 
         route = []
         current_lat = self.depot["latitude"]
         current_lon = self.depot["longitude"]
 
         for priority in self.PRIORITY_LEVELS:
-            remaining = list(groups.get(priority, []))
+            remaining = list(priority_groups.get(priority, []))
 
             while remaining:
-                nearest = min(
+                nearest_bin = min(
                     remaining,
                     key=lambda item: self.calculate_distance(
                         current_lat,
@@ -91,46 +101,54 @@ class RoutingAgent:
                         item["longitude"],
                     ),
                 )
-                route.append(nearest)
-                current_lat = float(nearest["latitude"])
-                current_lon = float(nearest["longitude"])
-                remaining.remove(nearest)
+
+                route.append(nearest_bin)
+                current_lat = float(nearest_bin["latitude"])
+                current_lon = float(nearest_bin["longitude"])
+                remaining.remove(nearest_bin)
 
         return route
 
     def calculate_route_distance(self, route):
-        """Calculate round-trip distance, including the return to the depot."""
+        """Calculate round-trip distance, including return to the depot."""
         if not route:
             return 0.0
 
-        total = 0.0
+        total_distance = 0.0
         current_lat = self.depot["latitude"]
         current_lon = self.depot["longitude"]
 
         for bin_data in route:
             latitude = float(bin_data["latitude"])
             longitude = float(bin_data["longitude"])
-            total += self.calculate_distance(
-                current_lat, current_lon, latitude, longitude
-            )
-            current_lat, current_lon = latitude, longitude
 
-        total += self.calculate_distance(
+            total_distance += self.calculate_distance(
+                current_lat,
+                current_lon,
+                latitude,
+                longitude,
+            )
+            current_lat = latitude
+            current_lon = longitude
+
+        total_distance += self.calculate_distance(
             current_lat,
             current_lon,
             self.depot["latitude"],
             self.depot["longitude"],
         )
-        return total
+
+        return total_distance
 
     def optimize_route(self, route):
         """
         Apply priority-constrained 2-opt.
 
-        The returned iteration count is the number of accepted improving
-        rounds, not the number of candidate reversals evaluated.
+        The iteration count is the number of accepted improvement rounds,
+        not the number of candidate reversals evaluated.
         """
         route = list(route)
+
         if len(route) < 2:
             return route, 0
 
@@ -170,7 +188,7 @@ class RoutingAgent:
         return route, iterations
 
     def plan_route(self, decisions):
-        """Plan the route and return baseline and optimized route metrics."""
+        """Build the initial route, optimize it, and return route metrics."""
         bins_to_collect = [
             dict(item)
             for item in (decisions or [])
@@ -194,6 +212,7 @@ class RoutingAgent:
 
         for bin_data in bins_to_collect:
             bin_id = bin_data.get("bin_id", "Unknown")
+
             if "latitude" not in bin_data or "longitude" not in bin_data:
                 raise ValueError(f"Missing coordinates for {bin_id}")
 
@@ -218,8 +237,12 @@ class RoutingAgent:
         for bin_data in optimized_route:
             latitude = float(bin_data["latitude"])
             longitude = float(bin_data["longitude"])
+
             leg_distance = self.calculate_distance(
-                current_lat, current_lon, latitude, longitude
+                current_lat,
+                current_lon,
+                latitude,
+                longitude,
             )
 
             route_details.append({
@@ -230,7 +253,9 @@ class RoutingAgent:
                 "longitude": longitude,
                 "distance_from_previous_km": round(leg_distance, 3),
             })
-            current_lat, current_lon = latitude, longitude
+
+            current_lat = latitude
+            current_lon = longitude
 
         return_distance = self.calculate_distance(
             current_lat,
@@ -239,29 +264,31 @@ class RoutingAgent:
             self.depot["longitude"],
         )
 
-        saved = baseline_distance - optimized_distance
-        if abs(saved) <= self.EPSILON:
-            saved = 0.0
+        distance_saved = baseline_distance - optimized_distance
+        if abs(distance_saved) <= self.EPSILON:
+            distance_saved = 0.0
 
         improvement_percent = (
-            100 * saved / baseline_distance
+            distance_saved / baseline_distance * 100.0
             if baseline_distance > 0
             else 0.0
         )
-        improved = saved > self.EPSILON
+        improved = distance_saved > self.EPSILON
 
         return {
             "route": route_details,
             "initial_route_bin_ids": [
-                item.get("bin_id", "Unknown") for item in initial_route
+                item.get("bin_id", "Unknown")
+                for item in initial_route
             ],
             "optimized_route_bin_ids": [
-                item.get("bin_id", "Unknown") for item in optimized_route
+                item.get("bin_id", "Unknown")
+                for item in optimized_route
             ],
             "return_distance_km": round(return_distance, 3),
             "total_distance_km": round(optimized_distance, 3),
             "baseline_distance_km": round(baseline_distance, 3),
-            "distance_saved_km": round(saved, 3),
+            "distance_saved_km": round(distance_saved, 3),
             "improvement_percent": round(improvement_percent, 2),
             "optimization_improved": improved,
             "optimization_iterations": iterations,
