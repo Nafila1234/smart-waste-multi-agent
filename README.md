@@ -69,7 +69,7 @@ The system supports six waste categories:
 
 - **Source:** Kaggle
 - **Purpose:** Training and evaluating the Prediction Agent and supporting the Routing Agent
-- **Dataset Path:**https://www.kaggle.com/datasets/ajithdari/smart-waste-iot-and-computer-vision-dataset*
+- **Link:**https://www.kaggle.com/datasets/ajithdari/smart-waste-iot-and-computer-vision-dataset
 
 
 ## 3.3 Dataset Integration Strategy
@@ -82,10 +82,6 @@ To connect them within the system:
 2. The Vision Agent predicts the waste category from an image.
 3. The predicted category is associated with the corresponding simulated bin.
 4. The resulting information is used by the subsequent agents.
-
-> **Limitation:** This association is simulated and does not represent a real-world connection between the two datasets. It will be documented in the final report.
-
-> **Status:** Pending confirmation from the professor.
 
 ---
 
@@ -113,9 +109,7 @@ smart-waste-multi-agent/
 | Hadil LAOUFI | Prediction Agent (Linear Regression) |
 | Samira HAMMOUCHE | Routing Agent (Decision Tree) |
 
-**Coordinator and Demo App:** *To be decided*
-
----
+**Coordinator and Demo App:** "https://smart-waste-algeria.streamlit.app/"
 
 # 6. Development Rules and Conventions
 
@@ -178,9 +172,6 @@ The final demonstration will show the three agents working together through the 
    - `collect later`
    - `skip`
 
-> **Status:** To be completed.
-
----
 
 # 8. Project Summary
 
@@ -192,7 +183,6 @@ The system combines three machine learning approaches to support urban waste man
 
 A central coordinator connects the three agents into a unified workflow to support more efficient, data-driven waste collection decisions.
 
----
 
 ## Final Decision Pipeline
 
