@@ -1,10 +1,10 @@
-"""Streamlit interface for the SmartWaste AI demonstration."""
+"""SmartWaste AI: Streamlit interface for the urban waste collection system."""
 
+import os
 import sys
 from pathlib import Path
 
 import folium
-import joblib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -13,93 +13,60 @@ from PIL import Image
 from streamlit_folium import st_folium
 
 
-# ---------------------------------------------------------------------
-# Project path and application imports
-# ---------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from integration.coordinator import Coordinator
+from integration.llm_explainer import generate_briefing
 
 
-# ---------------------------------------------------------------------
-# Page configuration
-# ---------------------------------------------------------------------
+THRESHOLD = 85
+DEFAULT_DEPOT = (36.7500, 3.0500)
+PRIORITY_COLOURS = {
+    "CRITICAL": "#DC2626",
+    "HIGH": "#F59E0B",
+    "MEDIUM": "#2563EB",
+    "LOW": "#10B981",
+}
+PAGES = [
+    "📊 Dashboard",
+    "📈 Fill Forecast (Linear Regression)",
+    "📷 Optical Sorting (Vision CNN)",
+    "🧠 Decisions & Operator Briefing",
+    "🚚 Route Optimization (2-opt)",
+]
+
+
 st.set_page_config(
-    page_title="SmartWaste AI — Urban Waste Management",
+    page_title="SmartWaste AI",
     page_icon="♻️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-
-# ---------------------------------------------------------------------
-# Application styling
-# ---------------------------------------------------------------------
 st.markdown(
     """
     <style>
-        header[data-testid="stHeader"] {
-            display: none !important;
-        }
-
-        #MainMenu,
-        footer {
-            visibility: hidden !important;
-        }
-
-        .stApp,
-        [data-testid="stAppViewContainer"],
-        [data-testid="stMain"] {
+        header[data-testid="stHeader"] { display: none !important; }
+        #MainMenu, footer { visibility: hidden !important; }
+        .stApp, [data-testid="stMain"] {
             background-color: #F8FAFC !important;
             color: #1E293B !important;
         }
-
-        [data-testid="stMain"] h1,
-        [data-testid="stMain"] h2,
-        [data-testid="stMain"] h3,
-        [data-testid="stMain"] h4 {
-            color: #0F172A !important;
-            font-weight: 800 !important;
-        }
-
-        [data-testid="stMain"] p,
-        [data-testid="stMain"] label,
-        [data-testid="stMain"] [data-testid="stCaptionContainer"],
-        [data-testid="stMain"] [data-testid="stCaptionContainer"] * {
-            color: #475569 !important;
-        }
-
         [data-testid="stMetric"] {
-            background-color: #FFFFFF !important;
-            padding: 12px 14px !important;
-            border-radius: 12px !important;
+            background: #FFFFFF !important;
             border: 1px solid #CBD5E1 !important;
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.03) !important;
-            min-height: 96px !important;
+            border-radius: 12px !important;
+            padding: 12px 14px !important;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.03) !important;
         }
-
-        [data-testid="stMetricLabel"] * {
-            white-space: normal !important;
-            color: #475569 !important;
-            font-weight: 600 !important;
-            font-size: 0.85rem !important;
-        }
-
         [data-testid="stMetricValue"] * {
             color: #0F172A !important;
             font-weight: 800 !important;
-            font-size: 1.4rem !important;
         }
-
-        section[data-testid="stSidebar"] {
-            background-color: #0F172A !important;
-        }
-
-        section[data-testid="stSidebar"] * {
-            color: #F8FAFC !important;
-        }
+        section[data-testid="stSidebar"] { background-color: #0F172A !important; }
+        section[data-testid="stSidebar"] * { color: #F8FAFC !important; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -107,1190 +74,563 @@ st.markdown(
 
 
 # ---------------------------------------------------------------------
-# Cached resources and demo records
+# Demonstration data
 # ---------------------------------------------------------------------
+def make_bin(bin_id, fill, prev_fill, minutes, start_fill, weight,
+             energy, waste, confidence, lat, lon, overflow=False):
+    """Build one container record in the format the Coordinator expects."""
+    return {
+        "bin_id": bin_id,
+        "current": {
+            "bin_id": bin_id,
+            "fill_level": float(fill),
+            "weight": float(weight),
+            "energy_used": float(energy),
+            "time_diff": 10,
+            "minutes": minutes,
+            "niveau_initial": float(start_fill),
+        },
+        "previous": {"fill_level": float(prev_fill), "weight": float(weight) - 2.0},
+        # Demonstration values: the CNN is not run on these records.
+        "visual": {"waste_type": waste, "confidence": confidence},
+        "sensor": {"overflow_flag": overflow},
+        "latitude": lat,
+        "longitude": lon,
+    }
+
+
+@st.cache_data
+def get_fleet_records():
+    """Simulated fleet. Coordinates and readings are illustrative only."""
+    return [
+        make_bin("BIN_001", 92, 85, 30, 60, 35, 14, "plastic", 0.94, 36.7538, 3.0588),
+        make_bin("BIN_002", 98, 90, 30, 70, 42, 18, "battery", 0.98, 36.7580, 3.0640,
+                 overflow=True),
+        make_bin("BIN_003", 35, 30, 0, 25, 12, 6, "paper", 0.96, 36.7450, 3.0380),
+        make_bin("BIN_004", 86, 80, 30, 65, 38, 12, "organic", 0.99, 36.7620, 3.0510),
+        make_bin("BIN_005", 68, 60, 20, 50, 22, 8, "glass", 0.91, 36.7490, 3.0410),
+        make_bin("BIN_006", 89, 84, 30, 68, 36, 15, "metal", 0.93, 36.7510, 3.0480),
+    ]
+
+
 @st.cache_resource
-def get_system_coordinator():
-    """Load the Coordinator and its agents once per Streamlit session."""
+def get_coordinator():
     return Coordinator()
 
 
 @st.cache_resource
 def get_regression_slope():
-    """Return the trained regression slope in percentage points per minute."""
-    model_path = (
-        BASE_DIR
-        / "prediction_agent"
-        / "models"
-        / "modele_regression_lineaire.pkl"
-    )
-
+    """Slope of the trained regression on minutes, in percentage points/min."""
     try:
-        model = joblib.load(model_path)
-        feature_names = list(getattr(model, "feature_names_in_", []))
+        import joblib
 
-        if "minutes" not in feature_names:
-            return 2.12
-
-        minutes_index = feature_names.index("minutes")
-        return float(model.coef_[minutes_index])
+        model = joblib.load(
+            BASE_DIR / "prediction_agent" / "models" / "modele_regression_lineaire.pkl"
+        )
+        names = list(getattr(model, "feature_names_in_", []))
+        return float(model.coef_[names.index("minutes")])
     except Exception:
-        # Fallback comes from the reported simulated-data fit.
-        return 2.12
+        return None
 
 
-@st.cache_data
-def get_fleet_full_data():
-    """
-    Return illustrative fleet records for the interface demonstration.
-
-    These records and coordinates are simulated; they are not live sensor
-    or GPS observations.
-    """
-    return [
-        {
-            "bin_id": "BIN_001",
-            "current": {
-                "bin_id": "BIN_001",
-                "fill_level": 92.0,
-                "weight": 35.0,
-                "energy_used": 14.0,
-                "time_diff": 10,
-                "minutes": 30,
-                "niveau_initial": 60.0,
-            },
-            "previous": {"fill_level": 85.0, "weight": 30.0},
-            "visual": {
-                "waste_type": "Plastic",
-                "confidence": 0.94,
-                "hazard_detected": False,
-            },
-            "sensor": {
-                "overflow_flag": False,
-                "hazard_detected": False,
-            },
-            "latitude": 36.7538,
-            "longitude": 3.0588,
-        },
-        {
-            "bin_id": "BIN_002",
-            "current": {
-                "bin_id": "BIN_002",
-                "fill_level": 98.0,
-                "weight": 42.0,
-                "energy_used": 18.0,
-                "time_diff": 10,
-                "minutes": 30,
-                "niveau_initial": 70.0,
-            },
-            "previous": {"fill_level": 90.0, "weight": 38.0},
-            "visual": {
-                "waste_type": "Battery",
-                "confidence": 0.98,
-                "hazard_detected": True,
-            },
-            "sensor": {
-                "overflow_flag": True,
-                "hazard_detected": True,
-            },
-            "latitude": 36.7580,
-            "longitude": 3.0640,
-        },
-        {
-            "bin_id": "BIN_003",
-            "current": {
-                "bin_id": "BIN_003",
-                "fill_level": 35.0,
-                "weight": 12.0,
-                "energy_used": 6.0,
-                "time_diff": 10,
-                "minutes": 0,
-                "niveau_initial": 25.0,
-            },
-            "previous": {"fill_level": 30.0, "weight": 10.0},
-            "visual": {
-                "waste_type": "Paper",
-                "confidence": 0.96,
-                "hazard_detected": False,
-            },
-            "sensor": {
-                "overflow_flag": False,
-                "hazard_detected": False,
-            },
-            "latitude": 36.7450,
-            "longitude": 3.0380,
-        },
-        {
-            "bin_id": "BIN_004",
-            "current": {
-                "bin_id": "BIN_004",
-                "fill_level": 86.0,
-                "weight": 38.0,
-                "energy_used": 12.0,
-                "time_diff": 10,
-                "minutes": 30,
-                "niveau_initial": 65.0,
-            },
-            "previous": {"fill_level": 80.0, "weight": 34.0},
-            "visual": {
-                "waste_type": "Organic",
-                "confidence": 0.99,
-                "hazard_detected": False,
-            },
-            "sensor": {
-                "overflow_flag": False,
-                "hazard_detected": False,
-            },
-            "latitude": 36.7620,
-            "longitude": 3.0510,
-        },
-        {
-            "bin_id": "BIN_005",
-            "current": {
-                "bin_id": "BIN_005",
-                "fill_level": 68.0,
-                "weight": 22.0,
-                "energy_used": 8.0,
-                "time_diff": 10,
-                "minutes": 20,
-                "niveau_initial": 50.0,
-            },
-            "previous": {"fill_level": 60.0, "weight": 18.0},
-            "visual": {
-                "waste_type": "Glass",
-                "confidence": 0.91,
-                "hazard_detected": False,
-            },
-            "sensor": {
-                "overflow_flag": False,
-                "hazard_detected": False,
-            },
-            "latitude": 36.7490,
-            "longitude": 3.0410,
-        },
-        {
-            "bin_id": "BIN_006",
-            "current": {
-                "bin_id": "BIN_006",
-                "fill_level": 89.0,
-                "weight": 36.0,
-                "energy_used": 15.0,
-                "time_diff": 10,
-                "minutes": 30,
-                "niveau_initial": 68.0,
-            },
-            "previous": {"fill_level": 84.0, "weight": 31.0},
-            "visual": {
-                "waste_type": "Metal",
-                "confidence": 0.93,
-                "hazard_detected": False,
-            },
-            "sensor": {
-                "overflow_flag": False,
-                "hazard_detected": False,
-            },
-            "latitude": 36.7510,
-            "longitude": 3.0480,
-        },
-    ]
+def observed_rate(record):
+    """Fill rate from the last two readings, in percentage points per minute."""
+    current = record["current"]
+    previous = record["previous"]
+    return (current["fill_level"] - previous["fill_level"]) / current["time_diff"]
 
 
-def get_route_optimizer(coordinator):
-    """Support the current Coordinator attribute names."""
-    return (
-        getattr(coordinator, "routing_agent", None)
-        or getattr(coordinator, "route_optimizer", None)
-    )
+def minutes_to_threshold(fill, rate):
+    if fill >= THRESHOLD:
+        return 0.0
+    if rate is None or rate <= 0:
+        return None
+    return (THRESHOLD - fill) / rate
 
 
-def build_route_summary(route_info, decisions, coordinator):
-    """
-    Return route comparison values.
-
-    If the route result does not include the initial Nearest Neighbour order,
-    reconstruct it using the route optimizer's existing method.
-    """
-    route_info = route_info or {}
-    stops = route_info.get("route", []) or []
-
-    optimizer = get_route_optimizer(coordinator)
-    depot = getattr(
-        optimizer,
-        "depot",
-        {"latitude": 36.7500, "longitude": 3.0500},
-    )
-
-    depot_lat = float(depot.get("latitude", 36.7500))
-    depot_lon = float(depot.get("longitude", 3.0500))
-
-    collection_decisions = [
-        decision
-        for decision in decisions
-        if decision.get("collection_required", False)
-    ]
-
-    # Prefer metadata from a newer route-module version, if present.
-    initial_ids = route_info.get("initial_route_bin_ids")
-    initial_route_objects = None
-
-    # Otherwise reconstruct the Nearest Neighbour baseline using the
-    # route module methods shown in the supplied source.
-    if initial_ids is None and optimizer is not None:
-        generate_initial = getattr(optimizer, "generate_initial_route", None)
-        if callable(generate_initial):
-            try:
-                initial_route_objects = generate_initial(collection_decisions)
-                initial_ids = [
-                    item.get("bin_id", "Unknown")
-                    for item in initial_route_objects
-                ]
-            except Exception:
-                initial_route_objects = None
-                initial_ids = None
-
-    optimized_ids = route_info.get("optimized_route_bin_ids")
-    if optimized_ids is None:
-        optimized_ids = [
-            stop.get("bin_id", "Unknown")
-            for stop in stops
-        ]
-
-    total_distance = float(route_info.get("total_distance_km", 0.0))
-    return_distance = float(route_info.get("return_distance_km", 0.0))
-
-    baseline_value = route_info.get("baseline_distance_km")
-    if baseline_value is not None:
-        baseline_distance = float(baseline_value)
-    elif initial_route_objects is not None and optimizer is not None:
-        calculate_distance = getattr(
-            optimizer, "calculate_route_distance", None
-        )
-        if callable(calculate_distance):
-            baseline_distance = float(
-                calculate_distance(initial_route_objects)
-            )
-        else:
-            baseline_distance = total_distance
-    else:
-        baseline_distance = total_distance
-
-    if return_distance == 0.0 and stops and optimizer is not None:
-        last_stop = stops[-1]
-        distance_function = getattr(optimizer, "calculate_distance", None)
-        if callable(distance_function):
-            try:
-                return_distance = float(
-                    distance_function(
-                        float(last_stop["latitude"]),
-                        float(last_stop["longitude"]),
-                        depot_lat,
-                        depot_lon,
-                    )
-                )
-            except (KeyError, TypeError, ValueError):
-                return_distance = 0.0
-
-    saved_distance = float(
-        route_info.get(
-            "distance_saved_km",
-            baseline_distance - total_distance,
-        )
-    )
-
-    improvement_percent = float(
-        route_info.get(
-            "improvement_percent",
-            (saved_distance / baseline_distance * 100.0)
-            if baseline_distance > 0
-            else 0.0,
-        )
-    )
-
-    iterations = int(route_info.get("optimization_iterations", 0))
-    improved = bool(
-        route_info.get(
-            "optimization_improved",
-            saved_distance > 1e-9,
-        )
-    )
-
-    return {
-        "stops": stops,
-        "initial_ids": initial_ids or [],
-        "optimized_ids": optimized_ids or [],
-        "baseline_distance": baseline_distance,
-        "total_distance": total_distance,
-        "return_distance": return_distance,
-        "saved_distance": saved_distance,
-        "improvement_percent": improvement_percent,
-        "iterations": iterations,
-        "improved": improved,
-        "depot_latitude": depot_lat,
-        "depot_longitude": depot_lon,
-    }
+def fmt_minutes(value):
+    if value is None:
+        return "Not rising"
+    if value == 0:
+        return f"Already at {THRESHOLD}%+"
+    return f"{value:.1f} min"
 
 
-def render_route_map(route_summary):
-    """Display a simulated route on an OpenStreetMap basemap."""
+def hazard_source(decision):
+    if decision.get("waste_type") == "battery":
+        return "Vision (battery class)"
+    if decision.get("overflow_detected"):
+        return "Overflow sensor"
+    if decision.get("hazard_detected"):
+        return "Sensor"
+    return "None"
 
-    stops = route_summary.get("stops", [])
+
+def bar_figure(labels, values, colours, ylabel, ylim=None, threshold=None):
+    figure, axis = plt.subplots(figsize=(6, 3.8))
+    figure.patch.set_facecolor("#FFFFFF")
+    axis.bar(labels, values, color=colours, width=0.55)
+    axis.set_ylabel(ylabel)
+    if ylim:
+        axis.set_ylim(*ylim)
+    if threshold is not None:
+        axis.axhline(threshold, color="#EF4444", linestyle="--",
+                     linewidth=1.4, label=f"Threshold ({threshold}%)")
+        axis.legend(fontsize=8, loc="upper right")
+    axis.grid(axis="y", linestyle="--", alpha=0.3)
+    figure.tight_layout()
+    return figure
+
+
+def render_route_map(stops, depot):
     if not stops:
-        st.info("No bins currently require collection.")
+        st.info("No bins require collection.")
         return
 
-    depot = (
-        float(route_summary["depot_latitude"]),
-        float(route_summary["depot_longitude"]),
-    )
-    stop_points = [
-        (float(stop["latitude"]), float(stop["longitude"]))
-        for stop in stops
-    ]
-    route_points = [depot] + stop_points + [depot]
+    points = [depot] + [(s["latitude"], s["longitude"]) for s in stops] + [depot]
+    route_map = folium.Map(location=depot, zoom_start=14,
+                           tiles="OpenStreetMap", control_scale=True)
 
-    route_map = folium.Map(
-        location=depot,
-        zoom_start=14,
-        tiles="OpenStreetMap",
-        control_scale=True,
-    )
-
-    # The final segment explicitly returns to the depot.
-    for index in range(len(route_points) - 1):
-        is_return_leg = index == len(route_points) - 2
-
+    for index in range(len(points) - 1):
+        is_return = index == len(points) - 2
         folium.PolyLine(
-            [route_points[index], route_points[index + 1]],
-            color="#DC2626" if is_return_leg else "#2563EB",
+            points[index:index + 2],
+            color="#DC2626" if is_return else "#2563EB",
             weight=5,
             opacity=0.88,
-            dash_array="8, 8" if is_return_leg else None,
-            tooltip=(
-                "Return leg to Starting Depot"
-                if is_return_leg
-                else f"Route leg {index + 1}"
-            ),
+            dash_array="8, 8" if is_return else None,
+            tooltip="Return to depot" if is_return else f"Leg {index + 1}",
         ).add_to(route_map)
 
     folium.Marker(
         location=depot,
-        tooltip="Starting Depot / Return Depot",
-        popup=(
-            "<b>Starting Depot</b><br>"
-            "The route starts here and returns here at the end."
-        ),
-        icon=folium.Icon(
-            color="red",
-            icon="home",
-            prefix="fa",
-        ),
+        tooltip="Depot (start and end)",
+        popup="<b>Depot</b><br>The route starts and ends here.",
+        icon=folium.Icon(color="red", icon="home", prefix="fa"),
     ).add_to(route_map)
-
-    priority_colours = {
-        "CRITICAL": "#DC2626",
-        "HIGH": "#F59E0B",
-        "MEDIUM": "#2563EB",
-        "LOW": "#10B981",
-    }
 
     for index, stop in enumerate(stops, start=1):
         priority = str(stop.get("priority", "LOW")).upper()
-        colour = priority_colours.get(priority, "#2563EB")
-        bin_id = str(stop.get("bin_id", f"BIN_{index}"))
-        action = str(stop.get("action", "COLLECT"))
-
+        colour = PRIORITY_COLOURS.get(priority, "#2563EB")
         folium.CircleMarker(
-            location=[
-                float(stop["latitude"]),
-                float(stop["longitude"]),
-            ],
-            radius=9,
-            color=colour,
-            weight=2,
-            fill=True,
-            fill_color=colour,
-            fill_opacity=0.9,
-            tooltip=f"Stop {index}: {bin_id} ({priority})",
-            popup=(
-                f"<b>Stop {index}: {bin_id}</b><br>"
-                f"Priority: {priority}<br>"
-                f"Action: {action}"
-            ),
+            location=[stop["latitude"], stop["longitude"]],
+            radius=9, color=colour, weight=2,
+            fill=True, fill_color=colour, fill_opacity=0.9,
+            tooltip=f"Stop {index}: {stop['bin_id']} ({priority})",
+            popup=(f"<b>Stop {index}: {stop['bin_id']}</b><br>"
+                   f"Priority: {priority}<br>Action: {stop.get('action', '')}"),
         ).add_to(route_map)
 
-    route_map.fit_bounds(route_points)
+    route_map.fit_bounds(points)
+    st_folium(route_map, width=None, height=520,
+              returned_objects=[], key="route_map")
 
-    st_folium(
-        route_map,
-        width=None,
-        height=560,
-        returned_objects=[],
-        key="simulated_route_map",
+
+# ---------------------------------------------------------------------
+# Sidebar and pipeline
+# ---------------------------------------------------------------------
+st.sidebar.title("♻️ SmartWaste AI")
+st.sidebar.caption("Urban multi-agent waste collection")
+st.sidebar.caption("Demonstration data. No live sensor feed.")
+st.sidebar.markdown("---")
+page = st.sidebar.radio("Navigation", PAGES)
+
+if st.sidebar.button("Re-run demonstration"):
+    for key in ("pipeline", "briefing"):
+        st.session_state.pop(key, None)
+
+try:
+    coordinator = get_coordinator()
+except Exception as exc:
+    st.error(f"Could not load the agents: {exc}")
+    st.stop()
+
+if "pipeline" not in st.session_state:
+    with st.spinner("Running the agents on the demonstration fleet..."):
+        try:
+            st.session_state["pipeline"] = coordinator.run(get_fleet_records())
+        except Exception as exc:
+            st.error(f"The pipeline failed: {exc}")
+            st.stop()
+
+pipeline = st.session_state["pipeline"]
+decisions = pipeline["decisions"]
+route_info = pipeline["route"]
+records = {record["bin_id"]: record for record in get_fleet_records()}
+
+optimizer = getattr(coordinator, "route_optimizer", None) or getattr(
+    coordinator, "routing_agent", None)
+depot = getattr(optimizer, "depot", None)
+depot_point = (
+    (depot["latitude"], depot["longitude"]) if depot else DEFAULT_DEPOT
+)
+
+if pipeline.get("errors"):
+    st.warning(
+        "Some containers could not be processed: "
+        + ", ".join(e["bin_id"] for e in pipeline["errors"] if e.get("bin_id"))
     )
 
 
-# =================================================
-# Sidebar navigation
-# =================================================
-st.sidebar.title("♻️ SmartWaste AI")
-st.sidebar.caption("Urban Multi-Agent Waste System")
-st.sidebar.caption("Demonstration data; no live sensor feed.")
-st.sidebar.markdown("---")
-
-page = st.sidebar.radio(
-    "NAVIGATION",
-    [
-        "📊 Dashboard",
-        "📈 Fill Forecast (Linear Regression)",
-        "📷 Optical Sorting (Vision CNN)",
-        "🧠 Decisions & LLM Status",
-        "🚚 Route Optimization (2-Opt)",
-    ],
-)
-
-if st.sidebar.button("Refresh demonstration analysis"):
-    st.session_state.pop("pipeline_results", None)
-
-# =================================================
-# Run the coordinator once per session, or after refresh
-# =================================================
-try:
-    coordinator = get_system_coordinator()
-    bins_records = get_fleet_full_data()
-
-    if "pipeline_results" not in st.session_state:
-        with st.spinner("Running the demonstration pipeline..."):
-            st.session_state["pipeline_results"] = coordinator.run(bins_records)
-
-    pipeline_results = st.session_state["pipeline_results"]
-    decisions = pipeline_results.get("decisions", [])
-    route_info = pipeline_results.get("route", {}) or {}
-
-except Exception as exc:
-    st.error(f"Could not run the demonstration pipeline: {exc}")
-    st.stop()
-
-
-# =================================================
-# 1. DASHBOARD
-# =================================================
-if page == "📊 Dashboard":
+# ---------------------------------------------------------------------
+# 1. Dashboard
+# ---------------------------------------------------------------------
+if page == PAGES[0]:
     st.title("Urban Waste Management Dashboard")
     st.caption(
-        "Demonstration dashboard using simulated bin and sensor records; "
-        "it is not live telemetry."
+        "Waste types and confidences on this page are fixed demonstration "
+        "values. Use the Optical Sorting page for real CNN predictions."
     )
 
     if not decisions:
-        st.warning("No bin decisions were returned by the Coordinator.")
+        st.warning("No decisions were produced.")
         st.stop()
 
-    total_bins = len(decisions)
-    critical_count = sum(
-        1 for decision in decisions
-        if decision.get("priority") == "CRITICAL"
-    )
-    to_collect_count = sum(
-        1 for decision in decisions
-        if decision.get("collection_required", False)
-    )
-    average_fill = float(
-        np.mean([
-            float(decision.get("current_fill", 0.0))
-            for decision in decisions
-        ])
-    )
+    critical = sum(d["priority"] == "CRITICAL" for d in decisions)
+    to_collect = sum(bool(d["collection_required"]) for d in decisions)
+    average_fill = float(np.mean([d["current_fill"] for d in decisions]))
 
-    metric_columns = st.columns(4)
-    metric_columns[0].metric("Total bins", str(total_bins))
-    metric_columns[1].metric(
-        "Critical bins",
-        str(critical_count),
-        delta=f"{critical_count} urgent",
-        delta_color="inverse",
-    )
-    metric_columns[2].metric("To collect", str(to_collect_count))
-    metric_columns[3].metric("Average fill", f"{average_fill:.1f}%")
+    cols = st.columns(5)
+    cols[0].metric("Total bins", len(decisions))
+    cols[1].metric("Critical bins", critical)
+    cols[2].metric("To collect", to_collect)
+    cols[3].metric("Need visual review", len(pipeline["needs_review"]))
+    cols[4].metric("Average fill", f"{average_fill:.1f}%")
 
     st.markdown("---")
-    col_left, col_right = st.columns(2)
+    left, right = st.columns(2)
 
-    with col_left:
-        st.subheader("Current Fill Levels (%)")
-        figure, axis = plt.subplots(figsize=(6, 3.8))
-        figure.patch.set_facecolor("#FFFFFF")
-        axis.set_facecolor("#FFFFFF")
-
-        bin_ids = [decision.get("bin_id", "Unknown") for decision in decisions]
-        fill_levels = [
-            float(decision.get("current_fill", 0.0))
-            for decision in decisions
-        ]
-
-        bars = axis.bar(
-            bin_ids,
-            fill_levels,
-            color="#3B82F6",
-            edgecolor="#2563EB",
-            width=0.55,
+    with left:
+        st.subheader("Current fill levels (%)")
+        fig = bar_figure(
+            [d["bin_id"] for d in decisions],
+            [d["current_fill"] for d in decisions],
+            "#3B82F6", "Fill level (%)", ylim=(0, 110), threshold=THRESHOLD,
         )
-        axis.set_ylim(0, 115)
-        axis.set_ylabel("Fill level (%)", color="#1E293B")
-        axis.axhline(
-            85,
-            color="#EF4444",
-            linestyle="--",
-            linewidth=1.5,
-            label="Threshold (85%)",
-        )
+        st.pyplot(fig)
+        plt.close(fig)
 
-        for bar in bars:
-            height = bar.get_height()
-            axis.text(
-                bar.get_x() + bar.get_width() / 2,
-                height + 2,
-                f"{height:.0f}%",
-                ha="center",
-                va="bottom",
-                fontsize=9,
-                fontweight="bold",
-                color="#0F172A",
-            )
-
-        axis.legend(loc="upper right", fontsize=8)
-        axis.grid(axis="y", linestyle="--", alpha=0.3)
-        plt.tight_layout()
-        st.pyplot(figure)
-        plt.close(figure)
-
-    with col_right:
-        st.subheader("Priority Distribution")
-        figure, axis = plt.subplots(figsize=(6, 3.8))
-        figure.patch.set_facecolor("#FFFFFF")
-        axis.set_facecolor("#FFFFFF")
-
-        priority_counts = (
-            pd.Series([
-                decision.get("priority", "LOW")
-                for decision in decisions
-            ])
+    with right:
+        st.subheader("Priority distribution")
+        counts = (
+            pd.Series([d["priority"] for d in decisions])
             .value_counts()
             .reindex(["CRITICAL", "HIGH", "MEDIUM", "LOW"], fill_value=0)
         )
-
-        bars = axis.bar(
-            priority_counts.index,
-            priority_counts.values,
-            color=["#EF4444", "#F59E0B", "#3B82F6", "#10B981"],
-            width=0.55,
+        fig = bar_figure(
+            list(counts.index), list(counts.values),
+            [PRIORITY_COLOURS[p] for p in counts.index],
+            "Number of bins", ylim=(0, max(int(counts.max()) + 2, 2)),
         )
-        axis.set_ylabel("Number of bins", color="#1E293B")
-        axis.set_ylim(0, max(int(priority_counts.max()) + 2, 2))
-
-        for bar in bars:
-            height = bar.get_height()
-            axis.text(
-                bar.get_x() + bar.get_width() / 2,
-                height + 0.1,
-                f"{int(height)}",
-                ha="center",
-                va="bottom",
-                fontsize=9,
-                fontweight="bold",
-                color="#0F172A",
-            )
-
-        axis.grid(axis="y", linestyle="--", alpha=0.3)
-        plt.tight_layout()
-        st.pyplot(figure)
-        plt.close(figure)
+        st.pyplot(fig)
+        plt.close(fig)
 
     st.markdown("---")
-    st.subheader("Fleet Status Summary")
-
-    overview_table = [
-        {
-            "Bin ID": decision.get("bin_id", "Unknown"),
-            "Waste type": str(decision.get("waste_type", "unknown")).capitalize(),
-            "Current fill": f"{float(decision.get('current_fill', 0.0)):.1f}%",
-            "Priority": decision.get("priority", "LOW"),
-            "Recommended action": decision.get("action", "MONITOR"),
-            "Hazard": (
-                "Yes"
-                if decision.get("hazard_detected", False)
-                else "No"
-            ),
-            "Collection required": (
-                "Yes"
-                if decision.get("collection_required", False)
-                else "No"
-            ),
-        }
-        for decision in decisions
-    ]
-
+    st.subheader("Fleet status")
     st.dataframe(
-        pd.DataFrame(overview_table),
+        pd.DataFrame([
+            {
+                "Bin": d["bin_id"],
+                "Waste type": str(d["waste_type"]).capitalize(),
+                "Current fill": f"{d['current_fill']:.1f}%",
+                "Priority": d["priority"],
+                "Action": d["action"],
+                "Hazard source": hazard_source(d),
+                "Collect": "Yes" if d["collection_required"] else "No",
+                "Visual review": "Yes" if d.get("needs_review") else "No",
+            }
+            for d in decisions
+        ]),
         use_container_width=True,
         hide_index=True,
     )
 
 
-# =================================================
-# 2. FILL FORECAST
-# =================================================
-elif page == "📈 Fill Forecast (Linear Regression)":
-    threshold = 85
+# ---------------------------------------------------------------------
+# 2. Fill forecast
+# ---------------------------------------------------------------------
+elif page == PAGES[1]:
     slope = get_regression_slope()
-
-    st.title("Prediction Agent — Linear Regression")
+    st.title("Prediction Agent: Fill Forecast")
+    slope_text = f"{slope:.2f}" if slope is not None else "unavailable"
     st.caption(
-        f"Fill-level forecast and estimated time to the "
-        f"{threshold}% collection threshold. "
-        f"Simulated-data slope: {slope:.2f} percentage points/minute."
+        f"Regression slope on the training data: {slope_text} percentage "
+        "points per minute. The observed rate uses each bin's last two readings."
     )
 
-    if not decisions:
-        st.warning("No prediction results were returned.")
-        st.stop()
+    rows = []
+    for d in decisions:
+        rate = observed_rate(records[d["bin_id"]])
+        rows.append({
+            "bin_id": d["bin_id"],
+            "current": d["current_fill"],
+            "forecast": d.get("predicted_fill"),
+            "rate": rate,
+            "regression_time": d.get("remaining_time_minutes"),
+            "observed_time": minutes_to_threshold(d["current_fill"], rate),
+            "tree": d.get("tree_prediction", 0),
+            "regression": d.get("regression_prediction", False),
+            "conflict": d.get("prediction_conflict", False),
+        })
 
-    current_levels = [
-        float(decision.get("current_fill", 0.0))
-        for decision in decisions
-    ]
+    forecasts = [r["forecast"] for r in rows if r["forecast"] is not None]
+    cols = st.columns(4)
+    cols[0].metric("Average current fill",
+                   f"{np.mean([r['current'] for r in rows]):.1f}%")
+    cols[1].metric("Average forecast (+10 min)",
+                   f"{np.mean(forecasts):.1f}%" if forecasts else "N/A")
+    cols[2].metric("Bins at 85%+ now",
+                   f"{sum(r['current'] >= THRESHOLD for r in rows)}/{len(rows)}")
+    cols[3].metric("Signals disagree",
+                   sum(bool(r["conflict"]) for r in rows))
 
-    predicted_levels = [
-        float(decision["predicted_fill"])
-        for decision in decisions
-        if decision.get("predicted_fill") is not None
-    ]
-
-    times_below_threshold = [
-        float(decision["remaining_time_minutes"])
-        for decision in decisions
-        if decision.get("remaining_time_minutes") is not None
-        and float(decision.get("current_fill", 0.0)) < threshold
-    ]
-
-    already_at_threshold = sum(
-        1 for value in current_levels if value >= threshold
-    )
-    average_current = float(np.mean(current_levels))
-    average_predicted = (
-        float(np.mean(predicted_levels))
-        if predicted_levels
-        else None
-    )
-    average_remaining = (
-        f"{np.mean(times_below_threshold):.1f} min"
-        if times_below_threshold
-        else "N/A"
-    )
-
-    metric_columns = st.columns(4)
-    metric_columns[0].metric("Current fill", f"{average_current:.1f}%")
-    metric_columns[1].metric(
-        "Forecast +10 min",
-        f"{average_predicted:.1f}%"
-        if average_predicted is not None
-        else "N/A",
-    )
-    metric_columns[2].metric("Time to 85%", average_remaining)
-    metric_columns[3].metric(
-        "Already at 85%+",
-        f"{already_at_threshold}/{len(decisions)}",
-    )
-
-    st.caption(
-        "Forecasts use a linear model trained on simulated readings over "
-        "30 minutes. Estimated times to 85% are extrapolations."
-    )
     st.markdown("---")
+    left, right = st.columns(2)
 
-    column_a, column_b = st.columns(2)
-
-    with column_a:
-        st.subheader("Current vs. Predicted Fill (+10 min)")
+    with left:
+        st.subheader("Current vs forecast (+10 min)")
+        positions = np.arange(len(rows))
+        width = 0.38
         figure, axis = plt.subplots(figsize=(6.5, 4))
         figure.patch.set_facecolor("#FFFFFF")
-        axis.set_facecolor("#FFFFFF")
-
-        positions = np.arange(len(decisions))
-        bar_width = 0.35
-
-        current_values = [
-            float(decision.get("current_fill", 0.0))
-            for decision in decisions
-        ]
-        predicted_values = [
-            (
-                float(decision["predicted_fill"])
-                if decision.get("predicted_fill") is not None
-                else np.nan
-            )
-            for decision in decisions
-        ]
-
-        current_bars = axis.bar(
-            positions - bar_width / 2,
-            current_values,
-            bar_width,
-            label="Current",
-            color="#3B82F6",
-        )
-        predicted_bars = axis.bar(
-            positions + bar_width / 2,
-            predicted_values,
-            bar_width,
-            label="Forecast +10 min",
-            color="#F59E0B",
-        )
-
-        for bar in list(current_bars) + list(predicted_bars):
-            height = bar.get_height()
-            if np.isfinite(height):
-                axis.text(
-                    bar.get_x() + bar.get_width() / 2,
-                    height + 1.5,
-                    f"{height:.0f}",
-                    ha="center",
-                    va="bottom",
-                    fontsize=8,
-                    color="#0F172A",
-                )
-
+        axis.bar(positions - width / 2, [r["current"] for r in rows],
+                 width, label="Current", color="#3B82F6")
+        axis.bar(positions + width / 2,
+                 [r["forecast"] if r["forecast"] is not None else np.nan for r in rows],
+                 width, label="Forecast +10 min", color="#F59E0B")
         axis.set_xticks(positions)
-        axis.set_xticklabels(
-            [decision.get("bin_id", "Unknown") for decision in decisions],
-            rotation=30,
-            color="#1E293B",
-        )
-        axis.set_ylim(0, 115)
-        axis.set_ylabel("Fill (%)", color="#1E293B")
-        axis.axhline(
-            threshold,
-            color="red",
-            linestyle="--",
-            label=f"Threshold ({threshold}%)",
-        )
+        axis.set_xticklabels([r["bin_id"] for r in rows], rotation=30)
+        axis.set_ylim(0, 110)
+        axis.set_ylabel("Fill (%)")
+        axis.axhline(THRESHOLD, color="red", linestyle="--", label="Threshold (85%)")
         axis.legend(fontsize=8, loc="upper right")
         axis.grid(axis="y", linestyle="--", alpha=0.3)
-        plt.tight_layout()
+        figure.tight_layout()
         st.pyplot(figure)
         plt.close(figure)
 
-    with column_b:
-        st.subheader("Illustrative Projection — Next 30 Minutes")
-        st.caption(
-            "Illustration using the reported simulated-data slope; "
-            "not a live sensor trajectory."
-        )
-
+    with right:
+        st.subheader("Projection from observed rates")
+        st.caption("Each line extends the bin's own last-two-readings rate for 30 minutes.")
         figure, axis = plt.subplots(figsize=(6.5, 4))
         figure.patch.set_facecolor("#FFFFFF")
-        axis.set_facecolor("#FFFFFF")
-
         minutes_ahead = np.linspace(0, 30, 31)
-
-        for decision in decisions:
-            current_fill = float(decision.get("current_fill", 0.0))
-            projected = np.minimum(
-                100,
-                current_fill + slope * minutes_ahead,
-            )
-            axis.plot(
-                minutes_ahead,
-                projected,
-                linewidth=1.8,
-                label=decision.get("bin_id", "Unknown"),
-            )
-
-        axis.axhline(
-            threshold,
-            color="red",
-            linestyle="--",
-            linewidth=1.3,
-            label=f"Threshold ({threshold}%)",
-        )
-        axis.set_xlabel("Minutes from now", color="#1E293B")
-        axis.set_ylabel("Illustrative fill (%)", color="#1E293B")
+        for r in rows:
+            projected = np.clip(r["current"] + r["rate"] * minutes_ahead, 0, 100)
+            axis.plot(minutes_ahead, projected, linewidth=1.8, label=r["bin_id"])
+        axis.axhline(THRESHOLD, color="red", linestyle="--", label="Threshold (85%)")
+        axis.set_xlabel("Minutes from now")
+        axis.set_ylabel("Projected fill (%)")
         axis.set_ylim(0, 105)
         axis.legend(fontsize=7, ncol=2, loc="lower right")
         axis.grid(linestyle="--", alpha=0.3)
-        plt.tight_layout()
+        figure.tight_layout()
         st.pyplot(figure)
         plt.close(figure)
 
     st.markdown("---")
-    st.subheader("Bin Prediction Details")
-
-    def format_remaining_time(decision):
-        remaining = decision.get("remaining_time_minutes")
-        current_fill = float(decision.get("current_fill", 0.0))
-
-        if remaining is None:
-            return "Unavailable"
-        if current_fill >= threshold or float(remaining) <= 0:
-            return f"Already at {threshold}%+"
-        return f"{float(remaining):.1f} min"
-
-    prediction_table = [
-        {
-            "Bin ID": decision.get("bin_id", "Unknown"),
-            "Current fill": f"{float(decision.get('current_fill', 0.0)):.1f}%",
-            "Predicted (+10 min)": (
-                f"{float(decision['predicted_fill']):.1f}%"
-                if decision.get("predicted_fill") is not None
-                else "N/A"
-            ),
-            "Estimated time to 85%": format_remaining_time(decision),
-            "Tree signal": (
-                "Collect"
-                if int(decision.get("tree_prediction", 0)) == 1
-                else "No collection"
-            ),
-            "Regression signal": (
-                "Collect"
-                if decision.get("regression_prediction", False)
-                else "No collection"
-            ),
-            "Signals disagree": (
-                "Yes"
-                if decision.get("prediction_conflict", False)
-                else "No"
-            ),
-        }
-        for decision in decisions
-    ]
-
+    st.subheader("Prediction details")
     st.dataframe(
-        pd.DataFrame(prediction_table),
+        pd.DataFrame([
+            {
+                "Bin": r["bin_id"],
+                "Current fill": f"{r['current']:.1f}%",
+                "Forecast +10 min": (
+                    f"{r['forecast']:.1f}%" if r["forecast"] is not None else "N/A"
+                ),
+                "Observed rate (%/min)": f"{r['rate']:.2f}",
+                "Time to 85%, regression": fmt_minutes(
+                    0.0 if r["current"] >= THRESHOLD else r["regression_time"]),
+                "Time to 85%, observed rate": fmt_minutes(r["observed_time"]),
+                "Tree signal": "Collect" if int(r["tree"]) == 1 else "No",
+                "Regression signal": "Collect" if r["regression"] else "No",
+                "Signals disagree": "Yes" if r["conflict"] else "No",
+            }
+            for r in rows
+        ]),
         use_container_width=True,
         hide_index=True,
     )
 
 
-# =================================================
-# 3. OPTICAL SORTING
-# =================================================
-elif page == "📷 Optical Sorting (Vision CNN)":
-    st.title("Vision Agent — Optical Waste Sorting")
+# ---------------------------------------------------------------------
+# 3. Optical sorting
+# ---------------------------------------------------------------------
+elif page == PAGES[2]:
+    st.title("Vision Agent: Optical Waste Sorting")
     st.caption(
-        "ResNet18 classification into battery, glass, metal, organic, "
-        "paper, and plastic."
+        "ResNet18 fine-tuned on six classes: battery, glass, metal, organic, "
+        "paper and plastic. Predictions below 80% confidence are sent to review."
     )
 
-    uploaded_file = st.file_uploader(
-        "Upload a waste photograph",
-        type=["jpg", "jpeg", "png"],
-    )
+    uploaded = st.file_uploader("Upload a waste photograph",
+                                type=["jpg", "jpeg", "png"])
 
-    if uploaded_file is not None:
+    if uploaded is not None:
         try:
-            image = Image.open(uploaded_file).convert("RGB")
+            image = Image.open(uploaded).convert("RGB")
         except Exception as exc:
-            st.error(f"Could not open the uploaded image: {exc}")
+            st.error(f"Could not open the image: {exc}")
             st.stop()
 
-        image_column, result_column = st.columns([1, 1])
+        image_col, result_col = st.columns(2)
+        with image_col:
+            st.image(image, caption="Uploaded photograph", use_container_width=True)
 
-        with image_column:
-            st.image(
-                image,
-                caption="Uploaded waste photograph",
-                use_container_width=True,
-            )
-
-        with result_column:
-            visual_adapter = getattr(coordinator, "visual_adapter", None)
-
-            if visual_adapter is None:
-                st.error(
-                    "The Vision Agent model is unavailable. "
-                    "No classification was produced."
-                )
+        with result_col:
+            if getattr(coordinator, "visual_adapter", None) is None:
+                st.error("The vision model is not loaded, so no classification was made.")
             else:
                 try:
-                    # The Vision Agent accepts a PIL image in this project.
-                    visual_result = coordinator.analyze_visual(
-                        {"image": image}
-                    )
-
-                    waste_type = visual_result.get(
-                        "waste_type",
-                        "unknown",
-                    )
-                    confidence = visual_result.get("confidence")
-                    hazard = bool(
-                        visual_result.get("hazard_detected", False)
-                    )
-                    needs_review = bool(
-                        visual_result.get("needs_review", False)
-                    )
-
-                    st.subheader("Classification result")
-                    st.metric(
-                        "Predicted category",
-                        str(waste_type).capitalize(),
-                    )
-
-                    if confidence is not None:
-                        st.metric(
-                            "Model confidence",
-                            f"{float(confidence) * 100:.1f}%",
-                        )
-                    else:
-                        st.metric("Model confidence", "Unavailable")
-
-                    if hazard:
-                        st.error(
-                            "Battery class detected. The application "
-                            "flags this class for safety review."
-                        )
-                    elif needs_review:
-                        st.warning(
-                            "The result is uncertain and should be reviewed."
-                        )
-                    else:
-                        st.success("Classification completed.")
-
+                    result = coordinator.analyze_visual({"image": image})
                 except Exception as exc:
-                    st.error(f"Vision inference failed: {exc}")
+                    st.error(f"Classification failed: {exc}")
+                    st.stop()
+
+                confidence = result.get("confidence")
+                st.subheader("Result")
+                st.metric("Predicted class", str(result["waste_type"]).capitalize())
+                st.metric(
+                    "Model confidence",
+                    f"{confidence * 100:.1f}%" if confidence is not None else "N/A",
+                )
+
+                if result.get("hazard_detected"):
+                    st.error(
+                        "Battery detected. This container is set to CRITICAL "
+                        "priority and needs immediate collection."
+                    )
+                elif result.get("needs_review"):
+                    st.warning(
+                        "Confidence is below 80%. A human should check this photograph."
+                    )
+                else:
+                    st.success("Accepted automatically.")
 
 
-# =================================================
-# 4. DECISIONS AND LLM STATUS
-# =================================================
-elif page == "🧠 Decisions & LLM Status":
-    st.title("Decision Agent — Collection Priorities")
+# ---------------------------------------------------------------------
+# 4. Decisions and operator briefing
+# ---------------------------------------------------------------------
+elif page == PAGES[3]:
+    st.title("Decision Agent: Priorities and Briefing")
     st.caption(
-        "Displayed decisions are produced by the deterministic Coordinator "
-        "workflow using demonstration records."
+        "Priorities come from deterministic rules. The language model below "
+        "only explains them; it cannot change them."
     )
 
     if not decisions:
-        st.info("The Coordinator returned no bin decisions.")
-    else:
-        critical_count = sum(
-            1 for decision in decisions
-            if decision.get("priority") == "CRITICAL"
-        )
-        high_count = sum(
-            1 for decision in decisions
-            if decision.get("priority") == "HIGH"
-        )
-        collect_count = sum(
-            1 for decision in decisions
-            if decision.get("collection_required", False)
-        )
+        st.info("No decisions were produced.")
+        st.stop()
 
-        decision_metrics = st.columns(3)
-        decision_metrics[0].metric("Critical", critical_count)
-        decision_metrics[1].metric("High", high_count)
-        decision_metrics[2].metric("Collection required", collect_count)
+    cols = st.columns(3)
+    cols[0].metric("Critical", sum(d["priority"] == "CRITICAL" for d in decisions))
+    cols[1].metric("High", sum(d["priority"] == "HIGH" for d in decisions))
+    cols[2].metric("Collection required", sum(bool(d["collection_required"]) for d in decisions))
 
-        st.subheader("Decision results")
-        decision_table = [
+    st.subheader("Decision table")
+    st.dataframe(
+        pd.DataFrame([
             {
-                "Bin ID": decision.get("bin_id", "Unknown"),
-                "Waste type": str(
-                    decision.get("waste_type", "unknown")
-                ).capitalize(),
-                "Current fill": (
-                    f"{float(decision.get('current_fill', 0.0)):.1f}%"
-                ),
-                "Priority": decision.get("priority", "LOW"),
-                "Action": decision.get("action", "MONITOR"),
-                "Collection required": (
-                    "Yes"
-                    if decision.get("collection_required", False)
-                    else "No"
-                ),
-                "Reason": decision.get("reason", ""),
+                "Bin": d["bin_id"],
+                "Waste type": str(d["waste_type"]).capitalize(),
+                "Fill": f"{d['current_fill']:.1f}%",
+                "Priority": d["priority"],
+                "Action": d["action"],
+                "Hazard source": hazard_source(d),
+                "Reason": d["reason"],
             }
-            for decision in decisions
-        ]
-
-        st.dataframe(
-            pd.DataFrame(decision_table),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        st.subheader("Operational summary")
-        critical_bins = [
-            decision.get("bin_id", "Unknown")
-            for decision in decisions
-            if decision.get("priority") == "CRITICAL"
-        ]
-        if critical_bins:
-            st.error(
-                "Critical-priority bins: "
-                + ", ".join(critical_bins)
-            )
-        else:
-            st.success("No critical-priority bins were identified.")
-
-        selected_bins = [
-            decision.get("bin_id", "Unknown")
-            for decision in decisions
-            if decision.get("collection_required", False)
-        ]
-        st.write(
-            "**Bins selected for collection:** "
-            + (", ".join(selected_bins) if selected_bins else "None")
-        )
+            for d in decisions
+        ]),
+        use_container_width=True,
+        hide_index=True,
+    )
 
     st.markdown("---")
-    st.subheader("LLM integration status")
+    st.subheader("Operator briefing")
 
-    st.info(
-        "The reviewed Coordinator uses the deterministic Decision Agent. "
-        "The Groq-based LLM decision implementation was tested separately, "
-        "but it is not shown as part of the deployed end-to-end workflow. "
-        "The summary above is generated from the actual returned decisions; "
-        "it is not presented as an LLM response."
-    )
+    if st.button("Generate briefing"):
+        with st.spinner("Writing the briefing..."):
+            text, source, note = generate_briefing(decisions, route_info)
+        st.session_state["briefing"] = (text, source, note)
 
-    llm_outputs = [
-        decision.get("llm_explanation")
-        for decision in decisions
-        if decision.get("llm_explanation")
-    ]
-    if llm_outputs:
-        st.subheader("LLM output returned by the current pipeline")
-        for output in llm_outputs:
-            st.write(output)
+    if "briefing" in st.session_state:
+        text, source, note = st.session_state["briefing"]
+        if source == "llm":
+            st.success("Written by LLaMA-3.3-70B (Groq) from the rule-based decisions.")
+        else:
+            st.info("Rule-based briefing (no language model output).")
+        if note:
+            st.caption(note)
+        st.markdown(text)
+    else:
+        st.caption("Press the button to generate the briefing.")
 
 
-# =================================================
-# 5. ROUTE OPTIMIZATION
-# =================================================
-elif page == "🚚 Route Optimization (2-Opt)":
-    st.title("Route Optimization — Nearest Neighbour + 2-opt")
+# ---------------------------------------------------------------------
+# 5. Route optimization
+# ---------------------------------------------------------------------
+elif page == PAGES[4]:
+    st.title("Route Optimization: Nearest Neighbour + 2-opt")
     st.caption(
-        "Route locations in this demonstration are simulated. Distances "
-        "are Haversine distances, not road-network distances."
+        "Route optimization is an algorithm, not an agent. Distances are "
+        "straight-line Haversine distances between simulated coordinates."
     )
 
-    route_summary = build_route_summary(
-        route_info=route_info,
-        decisions=decisions,
-        coordinator=coordinator,
-    )
-    stops = route_summary["stops"]
-
+    stops = route_info.get("route", [])
     if not stops:
-        st.info("No bins currently require collection.")
-        st.write(
-            route_info.get(
-                "message",
-                "The route optimizer returned no collection stops.",
-            )
+        st.info(route_info.get("message", "No bins require collection."))
+        st.stop()
+
+    baseline = route_info.get("baseline_distance_km", 0.0)
+    total = route_info.get("total_distance_km", 0.0)
+    saved = route_info.get("distance_saved_km", baseline - total)
+    percent = route_info.get("improvement_percent", 0.0)
+
+    cols = st.columns(3)
+    cols[0].metric("Nearest Neighbour (round trip)", f"{baseline:.3f} km")
+    cols[1].metric("After 2-opt (round trip)", f"{total:.3f} km")
+    cols[2].metric("Distance saved", f"{saved:.3f} km", delta=f"{percent:.2f}%")
+
+    if route_info.get("optimization_improved"):
+        st.success(
+            f"2-opt shortened the route by {saved:.3f} km ({percent:.2f}%), "
+            "keeping every priority group in its order."
         )
     else:
-        st.caption(
-            "Total route distance includes the trip from the Starting Depot, "
-            "all collection stops, and the return to the depot."
-        )
+        st.info("2-opt found no improvement. The Nearest Neighbour route is kept.")
 
-        first_row = st.columns(2)
-        first_row[0].metric(
-            "Initial Nearest Neighbour route (round trip)",
-            f"{route_summary['baseline_distance']:.3f} km",
-        )
-        first_row[1].metric(
-            "Optimized total route (round trip)",
-            f"{route_summary['total_distance']:.3f} km",
-        )
+    st.caption(
+        f"Accepted 2-opt improvement rounds: {route_info.get('optimization_iterations', 0)}. "
+        "This is the number of accepted changes, not the number of routes tested."
+    )
 
-        second_row = st.columns(3)
-        if route_summary["saved_distance"] >= 0:
-            second_row[0].metric(
-                "Distance saved",
-                f"{route_summary['saved_distance']:.3f} km",
-                delta=f"{route_summary['improvement_percent']:.2f}%",
-            )
-        else:
-            second_row[0].metric(
-                "Distance above baseline",
-                f"{abs(route_summary['saved_distance']):.3f} km",
-                delta=f"{route_summary['improvement_percent']:.2f}%",
-                delta_color="inverse",
-            )
+    st.subheader("Route order")
+    initial = route_info.get("initial_route_bin_ids", [])
+    final = [s["bin_id"] for s in stops]
+    st.markdown("**Nearest Neighbour**")
+    st.code(" → ".join(["Depot"] + initial + ["Depot"]), language=None)
+    st.markdown("**After 2-opt**")
+    st.code(" → ".join(["Depot"] + final + ["Depot"]), language=None)
 
-        second_row[1].metric(
-            "Final return leg",
-            f"{route_summary['return_distance']:.3f} km",
-        )
-        second_row[2].metric("Collection stops", len(stops))
-
-        if route_summary["improved"]:
-            st.success(
-                "2-opt improved the initial Nearest Neighbour route by "
-                f"{route_summary['saved_distance']:.3f} km "
-                f"({route_summary['improvement_percent']:.2f}%)."
-            )
-        else:
-            st.info(
-                "2-opt found no strict improvement to the initial route."
-            )
-
-        st.caption(
-            "Accepted 2-opt improvement rounds: "
-            f"{route_summary['iterations']}. "
-            "This count is the number of accepted improvement rounds, "
-            "not the number of candidate routes evaluated."
-        )
-
-        initial_order = (
-            ["Starting Depot"]
-            + route_summary["initial_ids"]
-            + ["Return to Starting Depot"]
-        )
-        optimized_order = (
-            ["Starting Depot"]
-            + route_summary["optimized_ids"]
-            + ["Return to Starting Depot"]
-        )
-
-        st.subheader("Route order comparison")
-        initial_column, optimized_column = st.columns(2)
-
-        with initial_column:
-            st.markdown("**Initial route — Nearest Neighbour**")
-            st.code(" → ".join(initial_order), language=None)
-
-        with optimized_column:
-            st.markdown("**Final route — after 2-opt**")
-            st.code(" → ".join(optimized_order), language=None)
-
-        st.subheader("Optimized stop details")
-        stop_table = pd.DataFrame([
+    st.subheader("Stop details")
+    st.dataframe(
+        pd.DataFrame([
             {
-                "Stop": index,
-                "Bin ID": stop.get("bin_id", "Unknown"),
-                "Priority": stop.get("priority", "LOW"),
-                "Action": stop.get("action", "COLLECT"),
-                "Leg from previous point (km)": (
-                    f"{float(stop.get('distance_from_previous_km', 0.0)):.3f}"
-                ),
+                "Stop": i,
+                "Bin": s["bin_id"],
+                "Priority": s["priority"],
+                "Action": s["action"],
+                "Leg (km)": f"{s['distance_from_previous_km']:.3f}",
             }
-            for index, stop in enumerate(stops, start=1)
-        ])
+            for i, s in enumerate(stops, start=1)
+        ]),
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.caption(
+        f"Return leg to the depot: {route_info.get('return_distance_km', 0.0):.3f} km."
+    )
 
-        st.dataframe(
-            stop_table,
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        st.markdown("---")
-        st.subheader("Vehicle Route Simulation (OpenStreetMap)")
-        st.caption(
-            "The map uses simulated bin coordinates on an OpenStreetMap "
-            "basemap. Lines are straight Haversine segments; they do not "
-            "follow roads and do not represent live GPS tracking."
-        )
-
-        render_route_map(route_summary)
+    st.markdown("---")
+    st.subheader("Map")
+    render_route_map(stops, depot_point)
