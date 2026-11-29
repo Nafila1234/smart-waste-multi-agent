@@ -1,10 +1,10 @@
-"""Coordinator for the waste-classification and collection-planning system."""
+"""Coordinator for vision, prediction, decisions, and route optimization."""
 
 import sys
 from pathlib import Path
 
-
 BASE_DIR = Path(__file__).resolve().parents[1]
+
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
@@ -26,17 +26,7 @@ UNKNOWN_VISUAL = {
 
 
 class Coordinator:
-    """
-    Connect prediction, vision, decision, and route-optimization components.
-
-    decision_mode:
-        "auto"          Use Groq when configured; otherwise use rules.
-        "llm"           Try Groq; use rules on failure if llm_fallback=True.
-        "deterministic" Use the deterministic Decision Agent only.
-
-    Passing decision_agent explicitly injects that agent and disables
-    automatic LLM selection. This preserves support for existing tests.
-    """
+    """Coordinate the task agents and route-optimization module."""
 
     VALID_DECISION_MODES = {"auto", "llm", "deterministic"}
 
@@ -62,9 +52,10 @@ class Coordinator:
 
         self.review_threshold = float(review_threshold)
         self.llm_fallback = bool(llm_fallback)
-        self.llm_initialization_error = None
+        self.llm_enabled = False
+        self.llm_status = "Deterministic decision rules are active."
         self.llm_runtime_error = None
-        self.llm_decision_agent = None
+        self.llm_initialization_error = None
 
         if prediction_agent is None:
             from prediction_agent.prediction_agent import PredictionAgent
@@ -80,29 +71,38 @@ class Coordinator:
         if visual_adapter is None and weights_path:
             weights_path = Path(weights_path)
             if weights_path.exists():
-                from integration.visual_adapter import VisualAdapter
-                visual_adapter = VisualAdapter(str(weights_path))
+                try:
+                    from integration.visual_adapter import VisualAdapter
+                    visual_adapter = VisualAdapter(str(weights_path))
+                except Exception as exc:
+                    self.vision_initialization_error = type(exc).__name__
+                    visual_adapter = None
+            else:
+                self.vision_initialization_error = "Weights file not found"
+        else:
+            self.vision_initialization_error = None
 
         self.prediction_agent = prediction_agent
         self.routing_agent = routing_agent
+        # Alias retained for code that calls this component a route optimizer.
+        self.route_optimizer = routing_agent
         self.visual_adapter = visual_adapter
 
-        # A specifically injected agent is respected for tests or custom use.
+        # A supplied agent is useful for tests and takes precedence.
         if decision_agent is not None:
             self.deterministic_decision_agent = decision_agent
             self.decision_agent = decision_agent
             self.decision_mode = "injected"
-            self.llm_enabled = False
+            self.llm_status = "An injected decision agent is active."
             return
 
         from decision_agent.decision_agent import DecisionAgent
-
         self.deterministic_decision_agent = DecisionAgent()
         self.decision_agent = self.deterministic_decision_agent
         self.decision_mode = "deterministic"
-        self.llm_enabled = False
 
         if decision_mode == "deterministic":
+            self.llm_status = "Deterministic decision rules are active."
             return
 
         try:
@@ -114,10 +114,14 @@ class Coordinator:
             self.decision_agent = self.llm_decision_agent
             self.decision_mode = "llm"
             self.llm_enabled = True
+            self.llm_status = (
+                "Groq LLM is enabled for non-safety decisions. "
+                "Hazard, overflow, and fill-threshold overrides remain deterministic."
+            )
 
         except Exception as exc:
-            # Do not expose an API key or provider response in the UI.
             self.llm_initialization_error = type(exc).__name__
+            self.llm_decision_agent = None
 
             if not self.llm_fallback:
                 raise
@@ -125,14 +129,18 @@ class Coordinator:
             self.decision_agent = self.deterministic_decision_agent
             self.decision_mode = "deterministic_fallback"
             self.llm_enabled = False
+            self.llm_status = (
+                "Groq LLM is unavailable; deterministic decision rules "
+                "are being used."
+            )
 
     def analyze_visual(self, record):
-        """Return the image/classification result for one bin."""
+        """Return normalized visual information for one bin."""
         if record.get("image") is not None:
             if self.visual_adapter is None:
                 raise RuntimeError(
-                    "An image was supplied, but the Vision Agent model "
-                    "or visual adapter is unavailable."
+                    "An image was supplied, but the vision model or "
+                    "visual adapter is unavailable."
                 )
             visual = dict(self.visual_adapter.analyze(record["image"]))
 
@@ -153,7 +161,7 @@ class Coordinator:
         visual["waste_type"] = waste_type
         visual["confidence"] = confidence
 
-        # Treat the battery class as a conservative safety heuristic.
+        # Conservative class-based safety rule used in the project.
         visual["hazard_detected"] = bool(
             visual.get("hazard_detected", False)
             or waste_type in HAZARDOUS_CLASSES
@@ -170,10 +178,12 @@ class Coordinator:
         return visual
 
     def _evaluate_decision(self, prediction, visual, sensor):
-        """Use the selected decision implementation with safe fallback."""
-        if self.llm_decision_agent is not None:
+        """Call the selected decision component and fall back safely."""
+        llm_agent = getattr(self, "llm_decision_agent", None)
+
+        if llm_agent is not None:
             try:
-                result = self.llm_decision_agent.evaluate_bin(
+                result = llm_agent.evaluate_bin(
                     prediction,
                     visual,
                     sensor,
@@ -215,10 +225,6 @@ class Coordinator:
         elif self.llm_initialization_error:
             result["decision_source"] = "DETERMINISTIC_FALLBACK"
             result["llm_used"] = False
-            result["llm_fallback_reason"] = (
-                "The LLM was not available when the Coordinator started; "
-                "deterministic rules were used."
-            )
         else:
             result.setdefault("decision_source", "DETERMINISTIC_RULES")
             result["llm_used"] = False
@@ -226,19 +232,21 @@ class Coordinator:
         return result
 
     def process_bin(self, record):
-        """Process one bin through vision, prediction, and decision stages."""
+        """Run vision, prediction, and decision components for one bin."""
         required_fields = [
             "bin_id",
             "current",
             "latitude",
             "longitude",
         ]
-        missing = [
+        missing_fields = [
             field for field in required_fields
             if field not in record
         ]
-        if missing:
-            raise ValueError(f"Missing bin fields: {missing}")
+        if missing_fields:
+            raise ValueError(
+                f"Missing bin fields: {missing_fields}"
+            )
 
         visual = self.analyze_visual(record)
 
@@ -250,7 +258,8 @@ class Coordinator:
             record.get("previous"),
         )
 
-        # Propagate the visual battery signal to both decision implementations.
+        # Pass visual battery classification to the decision component as
+        # a hazard signal as well as retaining it in the visual dictionary.
         sensor = dict(record.get("sensor") or {})
         sensor["hazard_detected"] = bool(
             sensor.get("hazard_detected", False)
@@ -269,13 +278,14 @@ class Coordinator:
         decision["latitude"] = float(record["latitude"])
         decision["longitude"] = float(record["longitude"])
         decision["visual_confidence"] = visual.get("confidence")
-        decision["needs_review"] = bool(visual["needs_review"])
+        decision["needs_review"] = bool(
+            visual.get("needs_review", False)
+            or prediction.get("prediction_conflict", False)
+        )
         decision["remaining_time_minutes"] = prediction.get(
             "remaining_time_minutes"
         )
 
-        # Retain signals for the interface even if the LLM response itself
-        # only contains collection_required, priority, action, and reason.
         decision.setdefault(
             "tree_prediction",
             prediction.get("tree_collection_prediction", 0),
@@ -292,7 +302,7 @@ class Coordinator:
         return decision
 
     def run(self, bins_data):
-        """Process bins, record per-bin failures, and calculate a route."""
+        """Process bins, report per-bin errors, then calculate a route."""
         decisions = []
         errors = []
 
@@ -306,30 +316,25 @@ class Coordinator:
                 })
 
         route_result = self.routing_agent.plan_route(decisions)
-        review_bins = [
-            decision["bin_id"]
-            for decision in decisions
-            if decision.get("needs_review")
-        ]
 
-        if self.llm_enabled:
-            llm_status = (
-                "Groq LLM enabled for non-safety decisions. "
-                "Hazard, overflow, and fill-threshold overrides remain deterministic."
-            )
-        elif self.llm_initialization_error:
-            llm_status = (
-                "Groq LLM unavailable at startup; deterministic rules are active."
+        if self.llm_runtime_error:
+            status = (
+                "One or more Groq requests failed; deterministic fallback "
+                f"was used for affected bins ({self.llm_runtime_error})."
             )
         else:
-            llm_status = "Deterministic decision rules are active."
+            status = self.llm_status
 
         return {
             "decisions": decisions,
             "route": route_result,
-            "needs_review": review_bins,
+            "needs_review": [
+                decision["bin_id"]
+                for decision in decisions
+                if decision.get("needs_review")
+            ],
             "errors": errors,
             "llm_enabled": self.llm_enabled,
             "decision_mode": self.decision_mode,
-            "llm_status": llm_status,
+            "llm_status": status,
         }
