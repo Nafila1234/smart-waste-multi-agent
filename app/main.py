@@ -112,6 +112,29 @@ st.markdown(
             line-height: 1.55;
             font-weight: 600;
         }
+        section[data-testid="stSidebar"] [data-testid="stCaptionContainer"],
+section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] * {
+    color: #CBD5E1 !important;
+    opacity: 1 !important;
+}
+
+section[data-testid="stSidebar"] .stButton > button {
+    background-color: #1E293B !important;
+    color: #F8FAFC !important;
+    border: 1px solid #64748B !important;
+    opacity: 1 !important;
+}
+
+section[data-testid="stSidebar"] .stButton > button *,
+section[data-testid="stSidebar"] .stButton > button p {
+    color: #F8FAFC !important;
+    opacity: 1 !important;
+}
+
+section[data-testid="stSidebar"] .stButton > button:hover {
+    background-color: #334155 !important;
+    border-color: #94A3B8 !important;
+}
     </style>
     """,
     unsafe_allow_html=True,
