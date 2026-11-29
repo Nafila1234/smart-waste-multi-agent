@@ -33,7 +33,6 @@ from integration.coordinator import Coordinator
 # ---------------------------------------------------------------------
 st.set_page_config(
     page_title="SmartWaste AI — Urban Waste Management",
-    page_icon="♻️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -621,25 +620,18 @@ def render_route_map(route_summary):
 
 
 def show_route_sequence(title, bin_ids):
-    """Display each route stop on a separate line."""
     st.markdown(f"**{title}**")
 
     with st.container(border=True):
-        st.markdown("🏁 **Starting Depot**")
-
-        if bin_ids:
-            for number, bin_id in enumerate(bin_ids, start=1):
-                st.write(f"{number}. {bin_id}")
-        else:
-            st.write("No collection stops.")
-
-        st.markdown("↩️ **Return to Starting Depot**")
-
+        st.markdown("**START — Starting Depot**")
+        for number, bin_id in enumerate(bin_ids, start=1):
+            st.write(f"{number}. {bin_id}")
+        st.markdown("**END — Return to Starting Depot**")
 
 # ---------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------
-st.sidebar.title("♻️ SmartWaste AI")
+st.sidebar.title("SmartWaste AI")
 st.sidebar.caption("Urban Multi-Agent Waste System")
 st.sidebar.caption("Demonstration data; no live sensor feed.")
 st.sidebar.markdown("---")
@@ -647,11 +639,11 @@ st.sidebar.markdown("---")
 page = st.sidebar.radio(
     "NAVIGATION",
     [
-        "📊 Dashboard",
-        "📈 Fill Forecast (Linear Regression)",
-        "📷 Optical Sorting (Vision CNN)",
-        "🧠 Decisions & LLM Status",
-        "🚚 Route Optimization (2-Opt)",
+        "Dashboard",
+        "Fill Forecast (Linear Regression)",
+        "Waste Classification (CNN)",
+        "Collection Decisions",
+        "Route Optimization (2-Opt)",
     ],
 )
 
@@ -692,7 +684,7 @@ if pipeline_errors:
 # =================================================
 # 1. DASHBOARD
 # =================================================
-if page == "📊 Dashboard":
+if page == "Dashboard":
     st.title("Urban Waste Management Dashboard")
     st.caption(
         "Demonstration dashboard using simulated bin and sensor records; "
@@ -863,7 +855,7 @@ if page == "📊 Dashboard":
 # =================================================
 # 2. FILL FORECAST
 # =================================================
-elif page == "📈 Fill Forecast (Linear Regression)":
+elif page == "Fill Forecast (Linear Regression)":
     threshold = 85
     slope = get_regression_slope()
 
@@ -1096,7 +1088,7 @@ elif page == "📈 Fill Forecast (Linear Regression)":
 # =================================================
 # 3. OPTICAL SORTING
 # =================================================
-elif page == "📷 Optical Sorting (Vision CNN)":
+elif page == "Waste Classification (CNN)":
     st.title("Vision Agent — Optical Waste Sorting")
     st.caption(
         "ResNet18 classification into battery, glass, metal, organic, "
@@ -1180,7 +1172,7 @@ elif page == "📷 Optical Sorting (Vision CNN)":
 # =================================================
 # 4. DECISIONS AND LLM STATUS
 # =================================================
-elif page == "🧠 Decisions & LLM Status":
+elif page == "Collection Decisions":
     st.title("Decision Agent — Collection Priorities")
     st.caption(
         "Decisions below come from the Coordinator. "
@@ -1303,7 +1295,7 @@ elif page == "🧠 Decisions & LLM Status":
 # =================================================
 # 5. ROUTE OPTIMIZATION
 # =================================================
-elif page == "🚚 Route Optimization (2-Opt)":
+elif page == "Route Optimization (2-Opt)":
     st.title("Route Optimization — Nearest Neighbour + 2-opt")
     st.caption(
         "Route locations in this demonstration are simulated. Distances "
