@@ -23,13 +23,19 @@ class RoutingAgent:
     EPSILON = 1e-9
 
     def __init__(self, depot_latitude, depot_longitude):
+        latitude, longitude = self._validate_coordinates(
+            depot_latitude,
+            depot_longitude,
+            "depot",
+        )
         self.depot = {
-            "latitude": float(depot_latitude),
-            "longitude": float(depot_longitude),
+            "latitude": latitude,
+            "longitude": longitude,
         }
 
     @staticmethod
     def _validate_coordinates(latitude, longitude, label="location"):
+        """Convert and validate a pair of geographic coordinates."""
         try:
             latitude = float(latitude)
             longitude = float(longitude)
@@ -66,23 +72,23 @@ class RoutingAgent:
         delta_lat = lat2 - lat1
         delta_lon = lon2 - lon1
 
-        a = (
+        value = (
             math.sin(delta_lat / 2.0) ** 2
             + math.cos(lat1)
             * math.cos(lat2)
             * math.sin(delta_lon / 2.0) ** 2
         )
-        # Guard against small floating-point excursions outside [0, 1].
-        a = min(1.0, max(0.0, a))
+        value = min(1.0, max(0.0, value))
 
         central_angle = 2.0 * math.atan2(
-            math.sqrt(a),
-            math.sqrt(1.0 - a),
+            math.sqrt(value),
+            math.sqrt(1.0 - value),
         )
+
         return self.EARTH_RADIUS_KM * central_angle
 
     def get_priority(self, bin_data):
-        """Return a valid priority label; default to LOW for unknown values."""
+        """Return a recognized priority, defaulting to LOW."""
         priority = str(bin_data.get("priority", "LOW")).strip().upper()
         return priority if priority in self.PRIORITY_ORDER else "LOW"
 
@@ -104,11 +110,11 @@ class RoutingAgent:
             while remaining:
                 nearest_bin = min(
                     remaining,
-                    key=lambda bin_data: self.calculate_distance(
+                    key=lambda item: self.calculate_distance(
                         current_lat,
                         current_lon,
-                        bin_data["latitude"],
-                        bin_data["longitude"],
+                        item["latitude"],
+                        item["longitude"],
                     ),
                 )
 
@@ -120,7 +126,7 @@ class RoutingAgent:
         return route
 
     def calculate_route_distance(self, route):
-        """Calculate round-trip distance, including return to the depot."""
+        """Calculate round-trip distance, including the return to the depot."""
         if not route:
             return 0.0
 
@@ -153,11 +159,10 @@ class RoutingAgent:
 
     def optimize_route(self, route):
         """
-        Improve the route with priority-constrained 2-opt.
+        Improve a route with priority-constrained 2-opt.
 
-        Returns the improved route and the number of accepted improvement
-        rounds. The iteration count is not the number of candidate routes
-        examined.
+        Returns the optimized route and the number of accepted improvement
+        rounds. This is not the number of candidate reversals evaluated.
         """
         route = list(route)
 
@@ -177,7 +182,7 @@ class RoutingAgent:
                 for end in range(start + 1, len(route)):
                     end_priority = self.get_priority(route[end])
 
-                    # Keep reversals within a single priority group.
+                    # Keep each reversal within one priority group.
                     if end_priority != start_priority:
                         break
 
@@ -204,7 +209,7 @@ class RoutingAgent:
         return route, iterations
 
     def plan_route(self, decisions):
-        """Create an initial route and report the 2-opt result."""
+        """Build an initial route, optimize it, and return route metrics."""
         decisions = decisions or []
 
         bins_to_collect = [
@@ -242,11 +247,9 @@ class RoutingAgent:
             bin_data["latitude"] = latitude
             bin_data["longitude"] = longitude
 
-        # Baseline route: priority-constrained Nearest Neighbour.
         initial_route = self.generate_initial_route(bins_to_collect)
         baseline_distance = self.calculate_route_distance(initial_route)
 
-        # Improved route: priority-constrained 2-opt.
         optimized_route, iterations = self.optimize_route(initial_route)
         optimized_distance = self.calculate_route_distance(optimized_route)
 
@@ -293,6 +296,7 @@ class RoutingAgent:
             if baseline_distance > 0.0
             else 0.0
         )
+
         improved = distance_saved > self.EPSILON
 
         return {
@@ -318,3 +322,4 @@ class RoutingAgent:
                 else "2-opt found no strict improvement to the initial route."
             ),
         }
+
