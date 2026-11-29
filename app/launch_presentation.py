@@ -1,4 +1,4 @@
-"""Launch the SmartWaste AI demo in Google Colab with a Cloudflare tunnel."""
+"""Launch the SmartWaste AI demonstration from Google Colab."""
 
 import shutil
 import socket
@@ -19,8 +19,8 @@ CLOUDFLARED_URL = (
 )
 
 
-def stop_processes():
-    """Stop previous instances of this app and its tunnel, if any."""
+def stop_previous_processes():
+    """Stop earlier demonstration processes, if present."""
     subprocess.run(
         ["pkill", "-f", "[s]treamlit run app/main.py"],
         check=False,
@@ -35,8 +35,8 @@ def stop_processes():
     )
 
 
-def get_free_port(start=8501):
-    """Find an available localhost port."""
+def find_free_port(start=8501):
+    """Return an available local port for Streamlit."""
     for port in range(start, start + 100):
         with socket.socket() as sock:
             try:
@@ -44,61 +44,60 @@ def get_free_port(start=8501):
                 return port
             except OSError:
                 continue
-    raise RuntimeError("Could not find a free port for Streamlit.")
+
+    raise RuntimeError("Could not find an available port for Streamlit.")
 
 
 def get_cloudflared():
     """Find Cloudflare Tunnel or download its Linux executable."""
-    installed = shutil.which("cloudflared")
-    if installed:
-        return installed
+    executable = shutil.which("cloudflared")
+    if executable:
+        return executable
 
-    binary = Path("/content/cloudflared")
-    print("Downloading Cloudflare Tunnel...")
-
+    binary_path = Path("/content/cloudflared")
     request = urllib.request.Request(
         CLOUDFLARED_URL,
         headers={"User-Agent": "Mozilla/5.0"},
     )
 
+    print("Downloading Cloudflare Tunnel...")
     with urllib.request.urlopen(request, timeout=120) as response:
-        with binary.open("wb") as output:
+        with binary_path.open("wb") as output:
             shutil.copyfileobj(response, output)
 
-    binary.chmod(0o755)
-    return str(binary)
+    binary_path.chmod(0o755)
+    return str(binary_path)
 
 
-def wait_for_streamlit(process, url, log_path, timeout=90):
-    """Wait until Streamlit responds or report its startup log."""
-    for _ in range(timeout):
+def wait_for_streamlit(process, app_url, log_path, timeout_seconds=90):
+    """Wait for Streamlit to accept connections, or report its startup log."""
+    for _ in range(timeout_seconds):
         if process.poll() is not None:
             break
 
         try:
-            with urllib.request.urlopen(url, timeout=2):
+            with urllib.request.urlopen(app_url, timeout=2):
                 return
         except Exception:
             time.sleep(1)
 
-    log_text = log_path.read_text(errors="ignore")
+    recent_log = log_path.read_text(errors="ignore")
     raise RuntimeError(
         "Streamlit did not start successfully. Recent log output:\n"
-        + log_text[-5000:]
+        + recent_log[-5000:]
     )
 
 
 def main():
-    if not APP_FILE.exists():
+    if not APP_FILE.is_file():
         raise FileNotFoundError(f"Streamlit app not found: {APP_FILE}")
 
-    if not REQUIREMENTS_FILE.exists():
+    if not REQUIREMENTS_FILE.is_file():
         raise FileNotFoundError(
-            f"Dependency file not found: {REQUIREMENTS_FILE}"
+            f"Requirements file not found: {REQUIREMENTS_FILE}"
         )
 
-    # Install every project dependency, including streamlit-folium.
-    print("Installing dependencies from requirements.txt...")
+    print("Installing project dependencies from requirements.txt...")
     subprocess.run(
         [
             sys.executable,
@@ -112,9 +111,9 @@ def main():
         check=True,
     )
 
-    stop_processes()
+    stop_previous_processes()
 
-    port = get_free_port()
+    port = find_free_port()
     app_url = f"http://127.0.0.1:{port}"
     log_path = Path("/content/smartwaste-streamlit.log")
 
@@ -141,6 +140,8 @@ def main():
             stderr=subprocess.STDOUT,
         )
 
+    tunnel_process = None
+
     try:
         wait_for_streamlit(
             streamlit_process,
@@ -151,12 +152,11 @@ def main():
         cloudflared = get_cloudflared()
 
         print("\nStreamlit is running.")
-        print("Starting the temporary public Cloudflare URL...")
+        print("Starting the temporary Cloudflare public URL.")
         print("Keep this Colab cell running while using the demo.\n")
 
-        # This intentionally remains in the foreground so Colab displays
-        # the temporary trycloudflare.com URL.
-        subprocess.run(
+        # Run in the foreground so Colab displays the tunnel URL.
+        tunnel_process = subprocess.Popen(
             [
                 cloudflared,
                 "tunnel",
@@ -165,13 +165,16 @@ def main():
                 app_url,
             ],
             cwd=REPO_DIR,
-            check=False,
         )
+        tunnel_process.wait()
 
     except KeyboardInterrupt:
-        print("\nStopping the presentation demo.")
+        print("\nStopping the demonstration.")
 
     finally:
+        if tunnel_process is not None and tunnel_process.poll() is None:
+            tunnel_process.terminate()
+
         if streamlit_process.poll() is None:
             streamlit_process.terminate()
             try:
