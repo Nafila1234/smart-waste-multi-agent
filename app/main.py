@@ -1,5 +1,6 @@
 """Streamlit interface for the SmartWaste AI demonstration."""
 
+import os
 import sys
 from html import escape
 from pathlib import Path
@@ -165,10 +166,26 @@ def show_status_card(message, kind="info"):
 # ---------------------------------------------------------------------
 # Cached resources and simulated records
 # ---------------------------------------------------------------------
+
+def get_groq_api_key():
+    """Read the Groq key from Streamlit Secrets or the local environment."""
+    try:
+        secret_key = st.secrets["GROQ_API_KEY"]
+        if secret_key:
+            return str(secret_key)
+    except Exception:
+        pass
+
+    return os.getenv("GROQ_API_KEY")
+
+
 @st.cache_resource
 def get_system_coordinator():
-    """Load the Coordinator and its models once per Streamlit session."""
-    return Coordinator()
+    return Coordinator(
+        decision_mode="auto",
+        llm_api_key=get_groq_api_key(),
+        llm_fallback=True,
+    )
 
 
 @st.cache_resource
@@ -638,21 +655,21 @@ page = st.sidebar.radio(
     ],
 )
 
-if st.sidebar.button("Refresh demonstration analysis"):
-    st.session_state.pop("pipeline_results", None)
-
-
 # ---------------------------------------------------------------------
 # Run the Coordinator
 # ---------------------------------------------------------------------
 try:
     coordinator = get_system_coordinator()
+    bins_records = get_fleet_full_data()
+
+    # Keep a single set of decisions per session so changing pages does not
+    # trigger another Groq request for every bin.
+    if st.sidebar.button("Refresh demonstration analysis"):
+        st.session_state.pop("pipeline_results", None)
 
     if "pipeline_results" not in st.session_state:
         with st.spinner("Running the demonstration pipeline..."):
-            st.session_state["pipeline_results"] = coordinator.run(
-                get_fleet_full_data()
-            )
+            st.session_state["pipeline_results"] = coordinator.run(bins_records)
 
     pipeline_results = st.session_state["pipeline_results"]
     decisions = pipeline_results.get("decisions", [])
@@ -1166,147 +1183,121 @@ elif page == "📷 Optical Sorting (Vision CNN)":
 elif page == "🧠 Decisions & LLM Status":
     st.title("Decision Agent — Collection Priorities")
     st.caption(
-        "The deployed Coordinator uses deterministic decisions "
-        "with demonstration records."
+        "Decisions below come from the Coordinator. "
+        "The source column distinguishes Groq decisions from safety "
+        "overrides and deterministic fallback."
     )
 
-    if not decisions:
-        st.info("The Coordinator returned no bin decisions.")
+    llm_count = sum(
+        decision.get("decision_source") == "GROQ_LLM"
+        for decision in decisions
+    )
+    safety_count = sum(
+        decision.get("decision_source") == "SAFETY_RULE"
+        for decision in decisions
+    )
+    fallback_count = sum(
+        decision.get("decision_source") == "DETERMINISTIC_FALLBACK"
+        for decision in decisions
+    )
+
+    source_columns = st.columns(3)
+    source_columns[0].metric("LLM decisions", llm_count)
+    source_columns[1].metric("Safety overrides", safety_count)
+    source_columns[2].metric("Deterministic fallbacks", fallback_count)
+
+    status = pipeline_results.get(
+        "llm_status",
+        "LLM status unavailable.",
+    )
+
+    if pipeline_results.get("llm_enabled"):
+        st.success(status)
     else:
-        critical_bins = [
-            item.get("bin_id", "Unknown")
-            for item in decisions
-            if item.get("priority") == "CRITICAL"
-        ]
-        selected_bins = [
-            item.get("bin_id", "Unknown")
-            for item in decisions
-            if item.get("collection_required", False)
-        ]
+        st.info(status)
 
-        if critical_bins:
-            show_status_card(
-                "Critical-priority bins: " + ", ".join(critical_bins),
-                "critical",
-            )
-        else:
-            show_status_card(
-                "No critical-priority bins were identified.",
-                "success",
-            )
-
-        metrics = st.columns(3)
-        metrics[0].metric(
-            "Critical bins",
-            sum(
-                item.get("priority") == "CRITICAL"
-                for item in decisions
-            ),
-        )
-        metrics[1].metric(
-            "High-priority bins",
-            sum(
-                item.get("priority") == "HIGH"
-                for item in decisions
-            ),
-        )
-        metrics[2].metric("Selected for collection", len(selected_bins))
-
-        st.subheader("Decision results")
-
-        decision_rows = [
+    if not decisions:
+        st.warning("The Coordinator returned no decisions.")
+    else:
+        rows = [
             {
-                "Bin ID": item.get("bin_id", "Unknown"),
+                "Bin ID": decision.get("bin_id", "Unknown"),
                 "Waste type": str(
-                    item.get("waste_type", "unknown")
+                    decision.get("waste_type", "unknown")
                 ).capitalize(),
-                "Fill": f"{float(item.get('current_fill', 0.0)):.1f}%",
-                "Priority": item.get("priority", "LOW"),
-                "Action": item.get("action", "MONITOR"),
-                "Collect": (
-                    "Yes"
-                    if item.get("collection_required", False)
-                    else "No"
+                "Current fill": (
+                    f"{float(decision.get('current_fill', 0.0)):.1f}%"
+                ),
+                "Predicted fill": (
+                    f"{float(decision['predicted_fill']):.1f}%"
+                    if decision.get("predicted_fill") is not None
+                    else "N/A"
+                ),
+                "Priority": decision.get("priority", "LOW"),
+                "Action": decision.get("action", "MONITOR"),
+                "Decision source": decision.get(
+                    "decision_source",
+                    "UNKNOWN",
                 ),
             }
-            for item in decisions
+            for decision in decisions
         ]
 
+        st.subheader("Decision results")
         st.dataframe(
-            pd.DataFrame(decision_rows),
+            pd.DataFrame(rows),
             use_container_width=True,
             hide_index=True,
         )
 
-        st.subheader("Decision evidence by bin")
+        st.subheader("Decision explanation by bin")
 
-        for item in decisions:
-            bin_id = item.get("bin_id", "Unknown")
-            priority = item.get("priority", "LOW")
-            action = item.get("action", "MONITOR")
+        for decision in decisions:
+            bin_id = decision.get("bin_id", "Unknown")
+            source = decision.get("decision_source", "UNKNOWN")
+            priority = decision.get("priority", "LOW")
+            action = decision.get("action", "MONITOR")
 
-            with st.expander(f"{bin_id} — {priority} — {action}"):
-                left, right = st.columns(2)
-
-                with left:
-                    st.write(
-                        "**Current fill:** "
-                        f"{float(item.get('current_fill', 0.0)):.1f}%"
-                    )
-
-                    predicted = item.get("predicted_fill")
-                    if predicted is None:
-                        st.write("**Predicted fill:** unavailable")
-                    else:
-                        st.write(
-                            f"**Predicted fill:** {float(predicted):.1f}%"
-                        )
-
-                    st.write(
-                        "**Waste type:** "
-                        f"{str(item.get('waste_type', 'unknown')).capitalize()}"
-                    )
-
-                with right:
-                    st.write(
-                        "**Decision Tree:** "
-                        f"{'Collect' if item.get('tree_prediction') == 1 else 'No collection'}"
-                    )
-                    st.write(
-                        "**Regression:** "
-                        f"{'Collect' if item.get('regression_prediction') else 'No collection'}"
-                    )
-                    st.write(
-                        "**Signals disagree:** "
-                        f"{'Yes' if item.get('prediction_conflict') else 'No'}"
-                    )
-                    st.write(
-                        "**Hazard:** "
-                        f"{'Detected' if item.get('hazard_detected') else 'Not detected'}"
-                    )
-                    st.write(
-                        "**Overflow:** "
-                        f"{'Detected' if item.get('overflow_detected') else 'Not detected'}"
-                    )
-
+            with st.expander(
+                f"{bin_id} — {priority} — {action} — {source}"
+            ):
                 st.write(
-                    "**Decision reason:**",
-                    item.get("reason", "Not provided"),
+                    "**Reason:**",
+                    decision.get("reason", "No reason was returned."),
+                )
+                st.write(
+                    "**Tree signal:**",
+                    "Collect"
+                    if decision.get("tree_prediction") == 1
+                    else "No collection",
+                )
+                st.write(
+                    "**Regression signal:**",
+                    "Collect"
+                    if decision.get("regression_prediction")
+                    else "No collection",
+                )
+                st.write(
+                    "**Prediction conflict:**",
+                    "Yes"
+                    if decision.get("prediction_conflict")
+                    else "No",
+                )
+                st.write(
+                    "**Hazard:**",
+                    "Detected"
+                    if decision.get("hazard_detected")
+                    else "Not detected",
+                )
+                st.write(
+                    "**Overflow:**",
+                    "Detected"
+                    if decision.get("overflow_detected")
+                    else "Not detected",
                 )
 
-                explanation = item.get("llm_explanation")
-                if explanation:
-                    st.markdown("**LLM explanation (advisory):**")
-                    st.write(explanation)
-
-    st.markdown("---")
-    st.subheader("LLM integration status")
-    show_status_card(
-        "The reviewed Coordinator uses the deterministic Decision Agent. "
-        "The Groq-based LLM decision module was tested separately; it is "
-        "not shown as part of the deployed end-to-end workflow.",
-        "info",
-    )
+                if decision.get("llm_fallback_reason"):
+                    st.warning(decision["llm_fallback_reason"])
 
 
 # =================================================
