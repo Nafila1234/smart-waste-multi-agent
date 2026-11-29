@@ -33,6 +33,7 @@ from integration.coordinator import Coordinator
 # ---------------------------------------------------------------------
 st.set_page_config(
     page_title="SmartWaste AI — Urban Waste Management",
+    page_icon="♻️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -631,7 +632,7 @@ def show_route_sequence(title, bin_ids):
 # ---------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------
-st.sidebar.title("SmartWaste AI")
+st.sidebar.title("♻️ SmartWaste AI")
 st.sidebar.caption("Urban Multi-Agent Waste System")
 st.sidebar.caption("Demonstration data; no live sensor feed.")
 st.sidebar.markdown("---")
