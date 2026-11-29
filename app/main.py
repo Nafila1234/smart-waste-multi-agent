@@ -1206,15 +1206,15 @@ elif page == "🧠 Decisions & LLM Status":
     source_columns[1].metric("Safety overrides", safety_count)
     source_columns[2].metric("Deterministic fallbacks", fallback_count)
 
-    status = pipeline_results.get(
+    llm_status = pipeline_results.get(
         "llm_status",
-        "LLM status unavailable.",
+        "LLM status is unavailable.",
     )
 
     if pipeline_results.get("llm_enabled"):
-        st.success(status)
+        st.success(llm_status)
     else:
-        st.info(status)
+        st.info(llm_status)
 
     if not decisions:
         st.warning("The Coordinator returned no decisions.")
